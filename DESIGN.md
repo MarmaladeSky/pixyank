@@ -2,8 +2,8 @@
 
 pixyank — Capture text from anywhere at your screen
 
-This document describes the proposed application. The current CLI implements
-help only.
+M1 freezes and dismisses the X11 desktop. The sections below also describe
+planned Wayland support, recognition and copying.
 
 ## Goals
 
@@ -48,17 +48,23 @@ help only.
 | Hover or focus         | Highlight the block and preview recognized text            |
 | Drag across text       | Choose a range, including parts of words or multiple lines |
 | Release after dragging | Copy the nonempty selection immediately                    |
+| Click the background   | Dismiss without copying on mouse button release             |
 | Esc                    | Cancel the session without initiating a copy               |
 
-An empty drag leaves the clipboard unchanged. A possible extension is Ctrl+A to
-select all recognized text.
+In M1 the whole screenshot is the background. Releasing the left, middle or
+right mouse button dismisses it just like Esc. Scrolling leaves it open.
+The overlay consumes the click so it cannot activate the application below.
+
+Once interactive controls are available, copy buttons and text selection take
+precedence over background dismissal. An empty drag leaves the clipboard
+unchanged. A possible extension is Ctrl+A to select all recognized text.
 
 ## Technology choices
 
 | Area        | Proposed tools                                   | Responsibility                                                 |
 | ----------- | ------------------------------------------------ | -------------------------------------------------------------- |
 | Application | Rust, GTK4 via gtk-rs, GLib                      | Desktop activation, event loop, windows and input              |
-| X11         | x11rb                                            | Direct capture of the root window                              |
+| X11         | x11rb                                            | M1 desktop capture, fullscreen overlay and input               |
 | Wayland     | ashpd                                            | Asynchronous screenshot request through the XDG Desktop Portal |
 | Recognition | Tesseract 5, fast language models, tesseract-sys | Local OCR with text geometry and confidence                    |
 | Images      | image                                            | Decode portal images and convert pixel formats                 |
@@ -72,14 +78,19 @@ permanently running capture service are outside the initial scope.
 
 ## Capture and display
 
-Expose an asynchronous `CaptureBackend` interface that reports capabilities and
-returns a `Screenshot` with available display mapping information. Select the
+For the shared backend, expose an asynchronous `CaptureBackend` interface that
+reports capabilities and returns a `Screenshot` with available display mapping information. Select the
 backend from the desktop session. A Wayland session may expose `DISPLAY` through
 XWayland, so that variable alone cannot identify native X11.
 
 ### X11
 
-Use `x11rb` to read the root window. Evaluate
+M1 uses `x11rb` to copy the root window and its children into a server-side
+pixmap before mapping the overlay. The pixmap supplies the background of a
+fullscreen X11 window. Esc and mouse dismissal share the same focus restoration
+and cleanup path. Closing the X11 connection releases the window and pixmap.
+
+When OCR needs pixels in application memory, evaluate
 [MIT-SHM capture](https://docs.rs/x11rb/latest/x11rb/protocol/shm/fn.get_image.html)
 to reduce transfer overhead where available. Keep a normal image request as a
 fallback.
@@ -102,8 +113,9 @@ portal available as the general Wayland path.
 
 ### Overlay and coordinates
 
-Use a GTK4 fullscreen window with a custom drawing area. Draw the frozen
-screenshot first, followed by dimming and block boundaries, selection
+Defer GTK4 until the interactive UI needs it. The planned fullscreen window
+uses a custom drawing area. Draw the frozen screenshot first, followed by
+dimming and block boundaries, selection
 highlights, focus and copy controls, then the confirmation. A frozen image keeps
 geometry stable even if the underlying application changes. No continuous
 capture is needed.
@@ -161,8 +173,9 @@ stable reading order for keyboard navigation and range selection.
 
 ## Program structure
 
-Start with one Cargo package. Introduce modules incrementally as each feature is
-built.
+M1 keeps startup and argument handling in `src/main.rs` and the X11 session
+in `src/x11.rs`. Introduce the following modules within the same Cargo package
+as each feature is built.
 
 ```text
 src/

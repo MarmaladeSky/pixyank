@@ -1,6 +1,6 @@
 # pixyank implementation plan
 
-M0 is the current baseline. M1 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
+M1 is implemented for X11. M2 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
 
 ## Manual test setup
 
@@ -21,13 +21,19 @@ Project meeting
 
 **Launch** with `cargo run -- -h`, `cargo run -- --help` and `cargo run -- --unknown`.
 
-**Check** that both help flags produce identical output and exit successfully. The unknown flag should print an error to stderr and exit with status 2. Running `cargo run` currently prints help. M1 changes that behavior on X11.
+**Check** that both help flags produce identical output and exit successfully. The unknown flag should print an error to stderr and exit with status 2. Starting with M1, running without arguments launches capture on X11.
 
 ## M1 — Freeze and dismiss an X11 desktop
 
 **Launch** with `cargo run` in a single-monitor X11 session, then repeat using the shortcut.
 
-**Check** with a visible ticking clock. The captured clock should stop, the screenshot should fill the display and clicking it should leave the underlying application untouched. Press Esc. The live clock should resume visibly, focus should return to the desktop and the clipboard should still contain `unchanged`. Repeat to verify a fresh capture.
+**Check** with a ticking clock and a clickable control visible. M1 uses `x11rb` for both capture and display. The screenshot should fill the display and the clock should appear frozen.
+
+1. Press Esc without clicking. The overlay should close.
+2. Relaunch and scroll. The overlay should stay open.
+3. Press and hold the left mouse button over the captured control. The overlay should stay open until release, then close without activating the underlying control. Repeat on fresh captures with the middle and right buttons.
+
+After each dismissal, verify that the live clock advances, the previous application regains focus and the clipboard still contains `unchanged`. Each launch should capture a fresh frame.
 
 ## M2 — Freeze and dismiss a Wayland desktop
 
@@ -57,7 +63,7 @@ Project meeting
 
 **Launch** with the shortcut. Drag across only `827491` and release.
 
-**Check** that the highlight follows the pointer and release copies exactly the six digits without spaces or another click. Repeat right to left, then drag from the digits through the end of the second line. Verify the line break survives. A click on empty space should leave the clipboard unchanged. Repeat with a partial word and supported non-ASCII text.
+**Check** that the highlight follows the pointer and release copies exactly the six digits without spaces or another click. Repeat right to left, then drag from the digits through the end of the second line. Verify the line break survives. On a fresh capture, click empty space. The overlay should close and the clipboard should stay unchanged. Repeat with a partial word and supported non-ASCII text.
 
 ## M7 — Confirm copies and recover from failures
 
