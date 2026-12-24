@@ -167,9 +167,24 @@ Preserve meaningful spaces and line breaks in copied ranges. Use Unicode-safe
 boundaries because a recognized symbol may span multiple bytes or code points.
 Perform selection against the existing document without rerunning OCR.
 
-Keep visual grouping separate from raw OCR grouping. Adjacent menus, terminal
-panes and unrelated windows may be incorrectly merged by the engine. Use a
-stable reading order for keyboard navigation and range selection.
+### Window boundaries
+
+Capture the window layout before mapping the overlay. X11 supplies mapped
+root children in stacking order. On Wayland, probe Sway IPC, Hyprland IPC,
+the Plasma window management protocol and the Pixyank GNOME Shell extension
+in sequence. Stop at the first nonempty layout that maps to the screenshot.
+The screenshot portal alone supplies no window coordinates. Hyprland and
+Plasma currently require a single output for geometry detection.
+
+Group OCR words only when their combined bounds fit inside a single visible
+window, including the space between the words. Check the frontmost window
+first when stacking order is available. Otherwise treat every intersecting
+edge as a possible boundary. This can split a block behind a floating window.
+Apply outline padding only when it passes the same check.
+
+Keep words outside known windows separate. Without a usable layout, show
+individual words throughout the screenshot. Omit a single OCR token that
+straddles a known boundary because TSV cannot divide its text reliably.
 
 ## Program structure
 

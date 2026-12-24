@@ -1,5 +1,9 @@
+mod inspect;
+mod ocr;
+mod render;
 mod session;
 mod wayland;
+mod windows;
 mod x11;
 
 use std::{env, process::ExitCode};
@@ -8,7 +12,8 @@ const HELP: &str = "pixyank — Capture text from anywhere at your screen
 
 Usage: pixyank [OPTIONS]
 
-Run without options to freeze the X11 or Wayland desktop. Click or press Esc to dismiss.
+Hover over an outline to preview text. Click or press Esc to dismiss.
+Requires Tesseract with English data on X11 or Wayland.
 
 Options:
   -h, --help  Print help";

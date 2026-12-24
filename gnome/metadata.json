@@ -1,0 +1,6 @@
+{
+  "uuid": "windows@pixyank.local",
+  "name": "Pixyank Window Geometry",
+  "description": "Provides visible window rectangles to session bus clients for window-aware text recognition.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}

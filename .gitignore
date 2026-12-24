@@ -7,3 +7,7 @@
 
 # Rustfmt backups
 **/*.rs.bk
+
+# Nix build symlinks
+/result
+/result-*

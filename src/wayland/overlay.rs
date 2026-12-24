@@ -1,4 +1,5 @@
 use super::Result;
+use crate::inspect::Inspector;
 use image::{DynamicImage, GenericImageView, RgbaImage, imageops};
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::{fs::File, io::Write, os::fd::AsFd};
@@ -22,9 +23,14 @@ struct Overlay {
     size: (i32, i32),
     configured: bool,
     dismissed: bool,
+    pointer: Option<(f64, f64)>,
 }
 
-pub fn show(conn: &Connection, image: DynamicImage) -> Result<()> {
+pub fn show(
+    conn: &Connection,
+    image: DynamicImage,
+    windows: crate::windows::Windows,
+) -> Result<()> {
     let (globals, mut queue) = registry_queue_init::<Overlay>(conn)?;
     let qh = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ())?;
@@ -45,40 +51,73 @@ pub fn show(conn: &Connection, image: DynamicImage) -> Result<()> {
         .ok()
         .map(|v| v.get_viewport(&surface, &qh, ()));
     let mut state = Overlay::default();
+    while !state.configured && !state.dismissed {
+        queue.blocking_dispatch(&mut state)?;
+    }
+    if state.dismissed {
+        return Ok(());
+    }
+    let mut inspector = Inspector::new(image.into_rgba8(), windows);
     let mut drawn = None;
     loop {
-        queue.blocking_dispatch(&mut state)?;
-        if state.dismissed {
-            return Ok(());
+        queue.dispatch_pending(&mut state)?;
+        if state.dismissed || inspector.expired() {
+            return Ok(inspector.finish()?);
         }
-        if !state.configured || drawn == Some(state.size) {
-            continue;
+        if state.configured {
+            let original = inspector.dimensions();
+            let size = match state.size {
+                (w, h) if w > 0 && h > 0 => (w as u32, h as u32),
+                _ => original,
+            };
+            let (point, scale) = map_pointer(state.pointer, original, size);
+            if let Some(frame) = inspector.redraw(point, scale, drawn != Some(size)) {
+                let (width, height) = size;
+                if let Some(viewport) = &viewport {
+                    viewport.set_destination(width as i32, height as i32);
+                }
+                let pixels = fit(
+                    DynamicImage::ImageRgba8(frame),
+                    width,
+                    height,
+                    viewport.is_some(),
+                );
+                let buffer = upload(&shm, &qh, pixels)?;
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage(0, 0, i32::MAX, i32::MAX);
+                surface.commit();
+                drawn = Some(size);
+            }
         }
-
-        let (w, h) = state.size;
-        let (width, height) = if w > 0 && h > 0 {
-            (w as u32, h as u32)
-        } else {
-            image.dimensions()
-        };
-        if let Some(viewport) = &viewport {
-            viewport.set_destination(width as i32, height as i32);
+        conn.flush()?;
+        if let Some(guard) = queue.prepare_read()
+            && inspector.wait(conn)?
+        {
+            guard.read()?;
         }
-        let pixels = fit(&image, width, height, viewport.is_some());
-        let buffer = upload(&shm, &qh, pixels)?;
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage(0, 0, i32::MAX, i32::MAX);
-        surface.commit();
-        drawn = Some(state.size);
     }
 }
 
-fn fit(image: &DynamicImage, width: u32, height: u32, can_scale: bool) -> RgbaImage {
+fn map_pointer(
+    pointer: Option<(f64, f64)>,
+    (iw, ih): (u32, u32),
+    (w, h): (u32, u32),
+) -> (Option<(f64, f64)>, f32) {
+    let ratio = (w as f64 / iw as f64).min(h as f64 / ih as f64);
+    let dw = (ratio * iw as f64).round().max(1.);
+    let dh = (ratio * ih as f64).round().max(1.);
+    let left = ((w as f64 - dw) / 2.).floor();
+    let top = ((h as f64 - dh) / 2.).floor();
+    let point = pointer.map(|(x, y)| ((x - left) * iw as f64 / dw, (y - top) * ih as f64 / dh));
+    (point, ratio.recip() as f32)
+}
+
+fn fit(image: DynamicImage, width: u32, height: u32, can_scale: bool) -> RgbaImage {
     // Let the compositor scale the original pixels when the aspect ratios match.
     let same_ratio = u64::from(image.width()) * u64::from(height)
         == u64::from(image.height()) * u64::from(width);
     if image.dimensions() == (width, height) || (can_scale && same_ratio) {
-        return image.to_rgba8();
+        return image.into_rgba8();
     }
     let scaled = image.resize(width, height, imageops::FilterType::Triangle);
     if scaled.dimensions() == (width, height) {
@@ -236,14 +275,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Overlay {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Linux input codes for left, right and middle mouse buttons.
-        if let wl_pointer::Event::Button {
-            button: 0x110..=0x112,
-            state: Value(wl_pointer::ButtonState::Released),
-            ..
-        } = event
-        {
-            state.dismissed = true;
+        use wl_pointer::Event::*;
+        match event {
+            Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => state.pointer = Some((surface_x, surface_y)),
+            Leave { .. } => state.pointer = None,
+            Button {
+                button: 0x110..=0x112,
+                state: Value(wl_pointer::ButtonState::Released),
+                ..
+            } => state.dismissed = true,
+            _ => {}
         }
     }
 }
@@ -274,17 +324,31 @@ mod tests {
     use image::Rgba;
 
     #[test]
+    fn maps_pointer_through_scale_and_letterboxing() {
+        let (point, scale) = map_pointer(Some((125., 100.)), (1000, 400), (500, 400));
+        assert_eq!(point, Some((250., 0.)));
+        assert_eq!(scale, 2.);
+        assert!(
+            map_pointer(Some((50., 99.)), (1000, 400), (500, 400))
+                .0
+                .unwrap()
+                .1
+                < 0.
+        );
+    }
+
+    #[test]
     fn keeps_native_resolution_only_when_the_compositor_can_scale() {
         let image = DynamicImage::new_rgba8(8, 4);
-        assert_eq!(fit(&image, 4, 2, true).dimensions(), (8, 4));
-        assert_eq!(fit(&image, 4, 2, false).dimensions(), (4, 2));
+        assert_eq!(fit(image.clone(), 4, 2, true).dimensions(), (8, 4));
+        assert_eq!(fit(image, 4, 2, false).dimensions(), (4, 2));
     }
 
     #[test]
     fn centers_an_uncropped_image_and_converts_it_to_xrgb() {
         let color = Rgba([10, 20, 30, 255]);
         let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 2, color));
-        let pixels = fit(&image, 4, 4, true);
+        let pixels = fit(image, 4, 4, true);
         assert_eq!(pixels[(0, 0)], Rgba([0; 4]));
         assert_eq!(pixels[(0, 1)], color);
         assert_eq!(pixels[(3, 2)], color);

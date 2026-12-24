@@ -1,10 +1,23 @@
 # pixyank implementation plan
 
-M1 is implemented for X11. M2 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
+M1–M3 have implementations for desktop testing. M4 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
 
 ## Manual test setup
 
-Run commands from the repository root. For graphical checks, run `cargo build` and bind the absolute path of `target/debug/pixyank` to a desktop shortcut. Use the shortcut while the test content is visible. Set the clipboard to `unchanged` before cancellation tests and paste into a different application to verify the result.
+Run commands from the repository root. Use the shortcut while the test content is visible. Set the clipboard to `unchanged` before cancellation tests and paste into a different application to verify the result.
+
+### Nix
+
+The flake builds natively on AMD64 and ARM64 Linux. It includes Tesseract 5 with English data. The desktop session supplies X11 or Wayland. Wayland also needs a running session bus and an XDG Desktop Portal backend with screenshot support.
+
+- `nix run .` launches pixyank. Use `nix run . -- --help` to check the CLI.
+- `nix build` creates `result/bin/pixyank`. Bind its absolute path to the shortcut. Rebuild after changing the source.
+- `nix develop` supplies the Rust tools and OCR engine for the Cargo commands below.
+- `nix flake check` builds the package and runs the tests, including OCR, for the current architecture.
+
+### Cargo
+
+Run `cargo build` and bind the absolute path of `target/debug/pixyank` to a desktop shortcut. Outside the Nix environment, follow the M3 setup below.
 
 Prepare a desktop with two widely separated text blocks in a large, high-contrast font. Put the first near the top left and the second near the bottom right. Keep the line break in the first block.
 
@@ -43,7 +56,30 @@ After each dismissal, verify that the live clock advances, the previous applicat
 
 ## M3 — Inspect recognized text on screen
 
+**Setup** requires Tesseract with English language data. Check that `tesseract --list-langs` includes `eng`.
+
+- The Nix package embeds the engine path. For standalone Cargo builds, put `tesseract` on the shortcut’s PATH or set `PIXYANK_TESSERACT` to its absolute path at build time or launch. A launch override takes precedence.
+- Run `cargo test --locked -- --include-ignored` in the same build environment to include local OCR tests.
+
+**Window geometry** is detected automatically. X11 uses the window tree.
+Wayland checks Sway, Hyprland, Plasma and the optional GNOME Shell extension
+in sequence. If none supplies usable geometry, expect individual word boxes.
+
+On GNOME Wayland, the included extension shares visible window rectangles
+with session bus clients. It does not expose titles or screenshots. To install
+it from this checkout, run the following commands, log out and back in, then
+run `gnome-extensions enable windows@pixyank.local`.
+
+```sh
+dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/windows@pixyank.local"
+mkdir -p "$dir"
+cp gnome/metadata.json gnome/extension.js "$dir/"
+```
+
 **Launch** with the shortcut on each backend using the two test blocks.
+Place them in separate windows with the first lines aligned. Verify that
+neither the outline nor the preview combines text from both windows. Repeat
+with a floating window obscuring the middle of a line.
 
 **Check** that the screenshot appears before recognition finishes. Each block should have a distinct aligned outline. Hover over each to verify the preview, including `827491` and the line break. Press Esc during recognition and confirm that late results never reopen the overlay. On a blank desktop, expect a brief no-text message and dismissal.
 
