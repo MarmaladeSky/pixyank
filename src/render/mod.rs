@@ -116,6 +116,27 @@ mod tests {
 
     #[test]
     #[ignore = "requires tesseract and English language data"]
+    fn recognize_small_text_on_both_backgrounds() {
+        let mut image = RgbaImage::from_pixel(480, 120, Rgba([22, 25, 28, 255]));
+        let mut canvas = PixmapMut::from_bytes(&mut image, 480, 120).unwrap();
+        let path = "src/wayland/windows/mod.rs";
+        text::draw(&mut canvas, &[path.chars().collect()], 40., 40., 0.8);
+        let frame = (0, 0, 480, 120);
+        for _ in 0..2 {
+            let windows =
+                crate::windows::Windows::project(frame, [frame], image.dimensions()).unwrap();
+            let blocks = Job::start(Arc::new(image.clone()), windows)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert_eq!(blocks.len(), 1, "{blocks:?}");
+            assert_eq!(blocks[0].text, path);
+            image::imageops::invert(&mut image);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires tesseract and English language data"]
     fn recognize_two_blocks() {
         let mut image = RgbaImage::from_pixel(1200, 600, Rgba([12, 18, 25, 255]));
         let mut canvas = PixmapMut::from_bytes(&mut image, 1200, 600).unwrap();
