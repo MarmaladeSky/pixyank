@@ -30,7 +30,7 @@ fn missing_display_is_a_runtime_error() {
 }
 
 #[test]
-fn wayland_is_rejected_even_with_an_xwayland_display() {
+fn wayland_connection_error_takes_precedence_over_xwayland() {
     for variable in ["XDG_SESSION_TYPE", "WAYLAND_DISPLAY"] {
         let result = pixyank()
             .env(variable, "wayland")
