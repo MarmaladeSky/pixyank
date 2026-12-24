@@ -66,7 +66,7 @@ unchanged. A possible extension is Ctrl+A to select all recognized text.
 | Application | Rust, GTK4 via gtk-rs, GLib                      | Desktop activation, event loop, windows and input              |
 | X11         | x11rb                                            | M1 desktop capture, fullscreen overlay and input               |
 | Wayland     | ashpd                                            | Asynchronous screenshot request through the XDG Desktop Portal |
-| Recognition | Tesseract 5, fast language models, tesseract-sys | Local OCR with text geometry and confidence                    |
+| Recognition | PP-OCRv5 Mobile, ncnn, Tesseract 5 fallback | Local OCR with text geometry                    |
 | Images      | image                                            | Decode portal images and convert pixel formats                 |
 | Drawing     | Cairo and Pango                                  | Outlines, highlights and Unicode text layout                   |
 | Clipboard   | GDK Clipboard                                    | Publish text and track ownership                               |
@@ -136,11 +136,11 @@ mapping.
 
 ## Recognition and selection
 
-Define an `OcrEngine` interface for initialization and recognition of a
-screenshot into a `Document`. Keep Tesseract handles and unsafe binding calls
-inside the engine adapter. Benchmark Tesseract against real desktop screenshots
-before committing to model or preprocessing choices. Ocrs and PaddleOCR are
-candidates if accuracy or distribution becomes a problem.
+The default engine runs PP-OCRv5 Mobile in a separate ncnn helper. Vulkan
+detects text regions and CPU workers recognize the lines in parallel using
+native-resolution crops. If Vulkan is unavailable or the helper fails, retry
+once with Tesseract on the same screenshot. Both engines feed the same
+window-aware grouping code. An empty result is a successful scan.
 
 ### Shared data model
 
@@ -157,7 +157,8 @@ candidates if accuracy or distribution becomes a problem.
 | `Selection`      | Anchor and current position in document order                 |
 | `Session`        | Current state, image, recognition result, focus and selection |
 
-Use Tesseract's
+PP-OCRv5 currently returns line boxes. Partial selection will require finer
+geometry from each engine. For the fallback, use Tesseract's
 [symbol-level bounding boxes](https://tesseract-ocr.github.io/tessapi/5.x/a00062_source.html)
 to support partial selection. For example, a user should be able to drag over
 just `827491` in “Your verification code is 827491”.
@@ -296,8 +297,8 @@ persistence after dismissal and behavior with and without a clipboard manager.
 
 ## Distribution
 
-Support native AMD64 and ARM64 Linux builds first. GTK4 and Tesseract introduce
-native dependencies including Cairo, Pango and Leptonica. Cross-compilation will
+Support native AMD64 and ARM64 Linux builds first. The Nix package bundles
+the ncnn helper, OpenCV, Vulkan loader, models and Tesseract fallback. Cross-compilation will
 require target libraries, development files and target-aware pkg-config
 configuration in addition to the existing Zig linker setup.
 

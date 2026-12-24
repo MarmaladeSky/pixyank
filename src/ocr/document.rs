@@ -8,7 +8,7 @@ pub struct Block {
 }
 
 fn invalid() -> Error {
-    Error::new(ErrorKind::InvalidData, "Invalid Tesseract TSV output")
+    Error::new(ErrorKind::InvalidData, "Invalid OCR TSV output")
 }
 
 // Word rows are already in reading order. Use their union to exclude whitespace

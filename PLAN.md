@@ -8,11 +8,11 @@ Run commands from the repository root. Use the shortcut while the test content i
 
 ### Nix
 
-The flake builds natively on AMD64 and ARM64 Linux. It includes Tesseract 5 with English data. The desktop session supplies X11 or Wayland. Wayland also needs a running session bus and an XDG Desktop Portal backend with screenshot support.
+The flake builds natively on AMD64 and ARM64 Linux. It includes PP-OCRv5 Mobile, ncnn, the Vulkan loader and Tesseract 5 with English data. The desktop session supplies X11 or Wayland. Wayland also needs a running session bus and an XDG Desktop Portal backend with screenshot support.
 
 - `nix run .` launches pixyank. Use `nix run . -- --help` to check the CLI.
 - `nix build` creates `result/bin/pixyank`. Bind its absolute path to the shortcut. Rebuild after changing the source.
-- `nix develop` supplies the Rust tools and OCR engine for the Cargo commands below.
+- `nix develop` supplies the Rust tools and both OCR engines for the Cargo commands below.
 - `nix flake check` builds the package and runs the tests, including OCR, for the current architecture.
 
 ### Cargo
@@ -56,14 +56,16 @@ After each dismissal, verify that the live clock advances, the previous applicat
 
 ## M3 — Inspect recognized text on screen
 
-**Setup** requires Tesseract with English language data. Check that `tesseract --list-langs` includes `eng`.
+**Setup** — The Nix package embeds both engine paths. Run `nix run .` to use Vulkan detection and parallel CPU recognition. If the helper fails or Vulkan is unavailable, pixyank retries the same screenshot with Tesseract.
 
-- The Nix package embeds the engine path. For standalone Cargo builds, put `tesseract` on the shortcut’s PATH or set `PIXYANK_TESSERACT` to its absolute path at build time or launch. A launch override takes precedence.
+- Run `nix run . -- --benchmark screenshot.png` to compare text and timings for both engines. Benchmark mode reports helper failures directly.
+- Set `PIXYANK_NCNN_CPU=1` for CPU-only PP-OCRv5 or `PIXYANK_NCNN=""` for Tesseract alone.
+- For standalone Cargo builds, set `PIXYANK_NCNN` to the helper path and provide `tesseract` with English data on PATH or via `PIXYANK_TESSERACT`. Launch settings override build-time paths.
 - Run `cargo test --locked -- --include-ignored` in the same build environment to include local OCR tests.
 
 **Window geometry** is detected automatically. X11 uses the window tree.
 Wayland checks Sway, Hyprland, Plasma and the optional GNOME Shell extension
-in sequence. If none supplies usable geometry, expect individual word boxes.
+in sequence. If none supplies usable geometry, expect separate boxes for each detected line with PP-OCRv5 or each word with Tesseract.
 
 On GNOME Wayland, the included extension shares visible window rectangles
 with session bus clients. It does not expose titles or screenshots. To install

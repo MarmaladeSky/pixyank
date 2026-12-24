@@ -125,7 +125,7 @@ mod tests {
         for _ in 0..2 {
             let windows =
                 crate::windows::Windows::project(frame, [frame], image.dimensions()).unwrap();
-            let blocks = Job::start(Arc::new(image.clone()), windows)
+            let blocks = Job::tesseract(Arc::new(image.clone()), windows)
                 .unwrap()
                 .finish()
                 .unwrap();
@@ -160,7 +160,7 @@ mod tests {
             (1200, 600),
         )
         .unwrap();
-        let blocks = Job::start(image.clone(), windows)
+        let blocks = Job::tesseract(image.clone(), windows)
             .unwrap()
             .finish()
             .unwrap();

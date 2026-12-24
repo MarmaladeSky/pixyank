@@ -66,7 +66,7 @@ pub enum Coverage {
     Unknown,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Windows {
     frames: Vec<Rect>,
     front_to_back: bool,
