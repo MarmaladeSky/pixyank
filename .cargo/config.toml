@@ -1,0 +1,2 @@
+[alias]
+build-linux = "build --locked --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu"

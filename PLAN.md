@@ -1,0 +1,82 @@
+# pixyank implementation plan
+
+M0 is the current baseline. M1 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
+
+## Manual test setup
+
+Run commands from the repository root. For graphical checks, run `cargo build` and bind the absolute path of `target/debug/pixyank` to a desktop shortcut. Use the shortcut while the test content is visible. Set the clipboard to `unchanged` before cancellation tests and paste into a different application to verify the result.
+
+Prepare a desktop with two widely separated text blocks in a large, high-contrast font. Put the first near the top left and the second near the bottom right. Keep the line break in the first block.
+
+```text
+Your verification code is 827491
+Expires in ten minutes.
+```
+
+```text
+Project meeting
+```
+
+## M0 — CLI baseline
+
+**Launch** with `cargo run -- -h`, `cargo run -- --help` and `cargo run -- --unknown`.
+
+**Check** that both help flags produce identical output and exit successfully. The unknown flag should print an error to stderr and exit with status 2. Running `cargo run` currently prints help. M1 changes that behavior on X11.
+
+## M1 — Freeze and dismiss an X11 desktop
+
+**Launch** with `cargo run` in a single-monitor X11 session, then repeat using the shortcut.
+
+**Check** with a visible ticking clock. The captured clock should stop, the screenshot should fill the display and clicking it should leave the underlying application untouched. Press Esc. The live clock should resume visibly, focus should return to the desktop and the clipboard should still contain `unchanged`. Repeat to verify a fresh capture.
+
+## M2 — Freeze and dismiss a Wayland desktop
+
+**Launch** with `cargo run` in a native Wayland session. Repeat M1 using the shortcut.
+
+**Check** that approving any portal prompt opens the correct frozen desktop and Esc dismisses it. If prompted again, cancel the request. No overlay should remain and the clipboard should be unchanged. Verify a subsequent launch works. Repeat the X11 check to catch backend selection regressions.
+
+## M3 — Inspect recognized text on screen
+
+**Launch** with the shortcut on each backend using the two test blocks.
+
+**Check** that the screenshot appears before recognition finishes. Each block should have a distinct aligned outline. Hover over each to verify the preview, including `827491` and the line break. Press Esc during recognition and confirm that late results never reopen the overlay. On a blank desktop, expect a brief no-text message and dismissal.
+
+## M4 — Copy a whole block with one click
+
+**Launch** with the shortcut. Click the first block’s copy button, wait for dismissal, then paste into another application.
+
+**Check** that both lines and only those lines paste correctly. Paste again after a delay. Launch again and copy the second block. The next paste should contain only `Project meeting`. Repeat without a clipboard manager where possible to verify that the hidden clipboard owner keeps the text available.
+
+## M5 — Copy without the mouse
+
+**Launch** with the shortcut and leave the pointer still.
+
+**Check** that Tab visibly focuses the first block, then the second. Shift+Tab should return to the first. Press Enter and verify the first block by pasting. Repeat using Ctrl+C on the second block. Cancel another session with Esc and verify that the previous copy survives.
+
+## M6 — Copy a precise mouse selection
+
+**Launch** with the shortcut. Drag across only `827491` and release.
+
+**Check** that the highlight follows the pointer and release copies exactly the six digits without spaces or another click. Repeat right to left, then drag from the digits through the end of the second line. Verify the line break survives. A click on empty space should leave the clipboard unchanged. Repeat with a partial word and supported non-ASCII text.
+
+## M7 — Confirm copies and recover from failures
+
+**Launch** with the shortcut and exercise the button, keyboard and drag paths separately.
+
+**Check** that each successful copy shows one top-center “Copied to clipboard” message for 600–800 ms before dismissal. The message should omit the copied text. Cancellation and failed copies should never show success. Launch again during recognition and while selecting. Only one session should be visible.
+
+**Failure check** using a development build with a documented way to simulate a clipboard write failure. Verify that the selection remains visible, the error is actionable and retry succeeds after restoring clipboard access.
+
+## M8 — Validate scaling, multiple displays and responsiveness
+
+**Launch** with `cargo build --release` followed by `./target/release/pixyank`. Bind the release binary for shortcut tests.
+
+**Check** at 100% and 200% scaling, fractional scaling where available and across two displays with different scales. Place test blocks near opposite edges. Verify that outlines, copy buttons and drag endpoints align. If display layout is unavailable, verify the fitted screenshot still allows accurate selection.
+
+**Measure** cold and warm launches against the [performance targets in DESIGN.md](DESIGN.md#performance-and-validation) using release timing diagnostics. Record CPU, resolution, desktop, backend and timings. Separate permission wait time from processing. Repeat ten sessions and check for accumulating windows, workers or retained screenshot buffers.
+
+## M9 — Install and run on AMD64 and ARM64
+
+**Launch** by installing the release package on a clean Linux desktop of each architecture and running `pixyank --help` followed by `pixyank`. Bind the installed executable to the shortcut.
+
+**Check** that the documented installation provides the native libraries and selected OCR language model without a development checkout. Repeat capture, keyboard copy, drag copy, paste after dismissal and cancellation on X11 and Wayland for each architecture. Record each combination separately, including any that could not be tested.

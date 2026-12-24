@@ -1,0 +1,9 @@
+# Cargo build output
+/target/
+
+# Local Zig caches used for cross-compilation
+/.zig-cache/
+/zig-cache/
+
+# Rustfmt backups
+**/*.rs.bk

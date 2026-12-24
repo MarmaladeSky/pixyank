@@ -1,0 +1,283 @@
+# pixyank design
+
+pixyank — Capture text from anywhere at your screen
+
+This document describes the proposed application. The current CLI implements
+help only.
+
+## Goals
+
+- Launch on demand from a desktop keyboard shortcut on Linux with X11 or
+  Wayland.
+- Let the user copy a whole text block or a precise selection from a frozen
+  screen.
+- Recognize text locally on AMD64 and ARM64. Keep screenshots and recognized
+  text out of logs.
+- Keep the interface responsive during recognition and release capture resources
+  promptly.
+
+## Capture session
+
+1. The user binds a desktop shortcut to `pixyank`. Running the binary without
+   arguments starts a capture. Both help flags work without initializing the GUI
+   or OCR.
+2. Capture the desktop before showing any pixyank window. Initialize the OCR
+   worker concurrently with capture.
+3. Show the frozen screenshot fullscreen as soon as it is available. Allow
+   cancellation while recognition runs.
+4. Draw an outline around each recognized text block. Give every block a copy
+   button. Slightly dim the surrounding screen, preserve the original appearance
+   of the text and show the OCR result on hover or keyboard focus so the user
+   can verify what will be copied.
+5. Let the user navigate blocks, click a copy button or drag across text.
+   Highlight the active block and the selected text distinctly.
+6. Once the clipboard accepts the text, show **Copied to clipboard** at the top
+   center of the overlay for 600–800 ms. Omit the copied text from the message
+   to protect sensitive content.
+7. Dismiss the overlay and release image and OCR resources. Keep serving
+   clipboard requests if needed.
+
+### Controls
+
+| Input                  | Action                                                     |
+| ---------------------- | ---------------------------------------------------------- |
+| Tab / Shift+Tab        | Focus the next or previous block in reading order          |
+| Enter                  | Copy the focused block                                     |
+| Ctrl+C                 | Copy the selection, falling back to the focused block      |
+| Click a copy button    | Copy its entire block                                      |
+| Hover or focus         | Highlight the block and preview recognized text            |
+| Drag across text       | Choose a range, including parts of words or multiple lines |
+| Release after dragging | Copy the nonempty selection immediately                    |
+| Esc                    | Cancel the session without initiating a copy               |
+
+An empty drag leaves the clipboard unchanged. A possible extension is Ctrl+A to
+select all recognized text.
+
+## Technology choices
+
+| Area        | Proposed tools                                   | Responsibility                                                 |
+| ----------- | ------------------------------------------------ | -------------------------------------------------------------- |
+| Application | Rust, GTK4 via gtk-rs, GLib                      | Desktop activation, event loop, windows and input              |
+| X11         | x11rb                                            | Direct capture of the root window                              |
+| Wayland     | ashpd                                            | Asynchronous screenshot request through the XDG Desktop Portal |
+| Recognition | Tesseract 5, fast language models, tesseract-sys | Local OCR with text geometry and confidence                    |
+| Images      | image                                            | Decode portal images and convert pixel formats                 |
+| Drawing     | Cairo and Pango                                  | Outlines, highlights and Unicode text layout                   |
+| Clipboard   | GDK Clipboard                                    | Publish text and track ownership                               |
+| Concurrency | std::thread and GLib                             | Run OCR off the UI thread and deliver results                  |
+| Diagnostics | thiserror and tracing                            | Typed errors and timing measurements                           |
+
+Use the desktop's shortcut configuration. A global key listener and a
+permanently running capture service are outside the initial scope.
+
+## Capture and display
+
+Expose an asynchronous `CaptureBackend` interface that reports capabilities and
+returns a `Screenshot` with available display mapping information. Select the
+backend from the desktop session. A Wayland session may expose `DISPLAY` through
+XWayland, so that variable alone cannot identify native X11.
+
+### X11
+
+Use `x11rb` to read the root window. Evaluate
+[MIT-SHM capture](https://docs.rs/x11rb/latest/x11rb/protocol/shm/fn.get_image.html)
+to reduce transfer overhead where available. Keep a normal image request as a
+fallback.
+
+### Wayland
+
+Use [ashpd](https://docs.rs/ashpd/latest/ashpd/desktop/screenshot/index.html) to
+request a non-interactive screenshot over D-Bus. The
+[Screenshot portal](https://github.com/flatpak/xdg-desktop-portal/blob/main/data/org.freedesktop.portal.Screenshot.xml)
+returns a URI. Decode the image promptly, avoid making extra files and clean up
+only temporary files owned by pixyank.
+
+The desktop backend controls authorization and may show a dialog. A single
+shortcut cannot guarantee silent capture on every compositor. Treat cancellation
+as a normal exit. Explain missing portal support or permission failures without
+modifying the clipboard.
+
+Consider compositor-specific backends only if measurements show a need. Keep the
+portal available as the general Wayland path.
+
+### Overlay and coordinates
+
+Use a GTK4 fullscreen window with a custom drawing area. Draw the frozen
+screenshot first, followed by dimming and block boundaries, selection
+highlights, focus and copy controls, then the confirmation. A frozen image keeps
+geometry stable even if the underlying application changes. No continuous
+capture is needed.
+
+[Fullscreen placement](https://docs.gtk.org/gtk4/method.Window.fullscreen_on_monitor.html)
+and keyboard focus depend on the window manager or compositor. Verify both on
+GNOME, KDE Plasma and a tiling Wayland compositor.
+
+Store recognition geometry in screenshot pixels. Use one reversible
+`DisplayMapping` for drawing and pointer hit testing. Account for image offsets,
+viewport size, scaling and any OCR preprocessing. A 3840 × 2160 image displayed
+at 200% scaling can occupy 1920 × 1080 logical units.
+
+Validate a single display first. Model multiple outputs independently for mixed
+scaling. When the portal provides insufficient layout metadata, fit the entire
+screenshot into one window and use its actual displayed bounds for input
+mapping.
+
+## Recognition and selection
+
+Define an `OcrEngine` interface for initialization and recognition of a
+screenshot into a `Document`. Keep Tesseract handles and unsafe binding calls
+inside the engine adapter. Benchmark Tesseract against real desktop screenshots
+before committing to model or preprocessing choices. Ocrs and PaddleOCR are
+candidates if accuracy or distribution becomes a problem.
+
+### Shared data model
+
+| Type             | Data                                                          |
+| ---------------- | ------------------------------------------------------------- |
+| `Point`, `Rect`  | Coordinates and bounds in a defined coordinate space          |
+| `Screenshot`     | Shared pixel buffer, dimensions, stride and format            |
+| `DisplayMapping` | Transform between image pixels and window coordinates         |
+| `Document`       | Recognized text, ordered blocks and text ranges               |
+| `TextBlock`      | Bounds, lines, confidence and reading order                   |
+| `TextLine`       | Ordered words and bounds                                      |
+| `Word`           | Recognized text, symbols, confidence and bounds               |
+| `Symbol`         | Recognized text fragment, bounds and range in the document    |
+| `Selection`      | Anchor and current position in document order                 |
+| `Session`        | Current state, image, recognition result, focus and selection |
+
+Use Tesseract's
+[symbol-level bounding boxes](https://tesseract-ocr.github.io/tessapi/5.x/a00062_source.html)
+to support partial selection. For example, a user should be able to drag over
+just `827491` in “Your verification code is 827491”.
+
+Map the pointer to the nearest valid text boundary and normalize reversed drags.
+Preserve meaningful spaces and line breaks in copied ranges. Use Unicode-safe
+boundaries because a recognized symbol may span multiple bytes or code points.
+Perform selection against the existing document without rerunning OCR.
+
+Keep visual grouping separate from raw OCR grouping. Adjacent menus, terminal
+panes and unrelated windows may be incorrectly merged by the engine. Use a
+stable reading order for keyboard navigation and range selection.
+
+## Program structure
+
+Start with one Cargo package. Introduce modules incrementally as each feature is
+built.
+
+```text
+src/
+├── main.rs                Entry point and exit codes
+├── cli.rs                 Argument parsing and help
+├── app.rs                 GTK activation and application lifetime
+├── session.rs             Capture lifecycle and state transitions
+├── error.rs               Typed errors
+├── capture/
+│   ├── mod.rs             CaptureBackend and backend selection
+│   ├── x11.rs             X11 capture
+│   └── wayland.rs         Portal capture
+├── ocr/
+│   ├── mod.rs             OcrEngine and worker coordination
+│   ├── tesseract.rs       Tesseract adapter
+│   └── preprocess.rs      Optional image preparation
+├── model/
+│   ├── mod.rs
+│   ├── geometry.rs        Bounds and display mapping
+│   ├── screenshot.rs      Pixel storage and metadata
+│   └── document.rs        Recognized text hierarchy
+├── interaction/
+│   ├── mod.rs
+│   ├── selection.rs       Ranges and text extraction
+│   ├── navigation.rs      Focus and reading order
+│   └── hit_test.rs        Pointer-to-text mapping
+├── ui/
+│   ├── mod.rs
+│   ├── window.rs          Fullscreen window and input events
+│   ├── overlay.rs         Block controls and previews
+│   ├── renderer.rs        Screenshot and highlights
+│   └── notification.rs    Timed confirmation
+└── clipboard.rs           Ownership and persistence
+tests/
+└── fixtures/              Synthetic screenshots and expected results
+```
+
+The application owns the session and coordinates capture, OCR, interaction, UI
+and clipboard services. Keep the model and interaction logic independent of GTK,
+Tesseract and platform APIs so they can be tested without a display.
+
+## State and resource lifetime
+
+```text
+Idle → Capturing → Recognizing → Interactive ⇄ Selecting
+                                    │             │
+                                    └──→ Copying ←┘
+                                            │
+                                       Confirming
+                                            │
+                                Dismiss and free resources
+                                            │
+                                  ClipboardOwner or Exit
+```
+
+- Run GTK and input handling on the main thread. Use one OCR worker initially.
+  Deliver results through the GLib event loop.
+- Associate work with a session ID. On cancellation, close the UI promptly,
+  request cancellation where supported and discard stale results.
+- Route repeated launches through
+  [application activation](https://docs.gtk.org/gio/method.Application.activate.html).
+  Focus an existing interactive session or start a new capture if only the
+  clipboard owner remains.
+- If recognition finds no text, show a brief message and dismiss. Report capture
+  or OCR initialization errors clearly. If copying fails, keep the selection
+  available for retry and suppress the success message.
+
+### Clipboard ownership
+
+On X11 and Wayland a process may need to keep serving clipboard contents after
+the window closes. Exiting immediately can make a later paste fail. See
+[Linux clipboard ownership](https://docs.rs/arboard/latest/arboard/trait.SetExtLinux.html).
+
+Publish plain text with GDK while the overlay has focus. Request persistence
+where supported. If necessary, keep the application event loop alive with only
+the copied text until another owner takes over or persistence is established.
+Track
+[local ownership](https://docs.gtk.org/gdk4/method.Clipboard.is_local.html) and
+release the application when it is safe to exit.
+
+## Performance and validation
+
+These are initial engineering targets. Measure cold and warm launches separately
+on both architectures.
+
+| Operation                               | Target                |
+| --------------------------------------- | --------------------- |
+| Show captured image after authorization | Under 150 ms          |
+| OCR on a typical 1080p desktop          | Under 1 second        |
+| Interaction and redraw                  | Under 16 ms per frame |
+| Publish clipboard text                  | Under 50 ms           |
+| Confirmation visibility                 | 600–800 ms            |
+
+A single RGBA buffer uses about 7.9 MiB at 1080p, 14.1 MiB at 1440p and 31.6 MiB
+at 4K. Share immutable buffers where possible, redraw on changes and measure the
+cost of conversion and preprocessing. Record timings separately for portal
+interaction, image decoding, OCR and rendering.
+
+Test reading order, Unicode ranges, reverse drags, multiline selection, empty
+selections and coordinate round trips without a desktop. On real desktops,
+verify permission cancellation, focus, mixed DPI, repeated activation, clipboard
+persistence after dismissal and behavior with and without a clipboard manager.
+
+## Distribution
+
+Support native AMD64 and ARM64 Linux builds first. GTK4 and Tesseract introduce
+native dependencies including Cairo, Pango and Leptonica. Cross-compilation will
+require target libraries, development files and target-aware pkg-config
+configuration in addition to the existing Zig linker setup.
+
+Keep language models independently installable. Consider Debian/Ubuntu packages,
+Fedora RPMs and an Arch PKGBUILD, followed by Flatpak after validating portal
+behavior.
+
+## Runnable milestones
+
+See [PLAN.md](PLAN.md) for milestones, launch instructions and manual acceptance
+tests.
