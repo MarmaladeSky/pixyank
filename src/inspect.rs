@@ -1,7 +1,7 @@
 use crate::{
     ocr::{Block, Job},
     render,
-    windows::Windows,
+    windows::{Rect, Windows},
 };
 use image::RgbaImage;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -18,9 +18,26 @@ enum State {
     Notice(&'static str, Instant, Option<io::Error>),
 }
 
+#[derive(Default)]
+struct Controls {
+    buttons: Vec<Rect>,
+    pressed: Option<usize>,
+    failed: bool,
+}
+
+impl Controls {
+    fn hit(&self, point: Option<(f64, f64)>) -> Option<usize> {
+        let point = point?;
+        self.buttons
+            .iter()
+            .rposition(|button| button.contains(point))
+    }
+}
+
 pub struct Inspector {
     image: Arc<RgbaImage>,
     state: State,
+    controls: Controls,
     hover: Option<usize>,
     dirty: bool,
 }
@@ -32,6 +49,7 @@ impl Inspector {
         Self {
             image,
             state,
+            controls: Controls::default(),
             hover: None,
             dirty: true,
         }
@@ -62,6 +80,31 @@ impl Inspector {
         self.image.dimensions()
     }
 
+    // Dismiss on release. Only a complete primary click on one button copies.
+    pub fn primary(
+        &mut self,
+        down: bool,
+        point: Option<(f64, f64)>,
+        copy: impl FnOnce(&str) -> io::Result<()>,
+    ) -> bool {
+        let hit = self.controls.hit(point);
+        if down {
+            self.controls.pressed = hit;
+            return false;
+        }
+        if let Some(i) = self.controls.pressed.take()
+            && hit == Some(i)
+            && let State::Ready(blocks) = &self.state
+            && let Err(error) = copy(&blocks[i].text)
+        {
+            eprintln!("pixyank: {error}");
+            self.controls.failed = true;
+            self.dirty = true;
+            return false;
+        }
+        true
+    }
+
     pub fn redraw(
         &mut self,
         pointer: Option<(f64, f64)>,
@@ -70,16 +113,34 @@ impl Inspector {
     ) -> Option<RgbaImage> {
         let (blocks, message): (&[Block], _) = match &self.state {
             State::Recognizing(..) => (&[], Some("Recognizing text…")),
-            State::Ready(blocks) => (blocks, None),
+            State::Ready(blocks) => (
+                blocks,
+                self.controls
+                    .failed
+                    .then_some("Copy failed. Try the button again."),
+            ),
             State::Notice(text, ..) => (&[], Some(*text)),
         };
-        let hover = pointer.and_then(|point| blocks.iter().position(|b| b.bounds.contains(point)));
+        if resized || self.controls.buttons.len() != blocks.len() {
+            self.controls.buttons = render::buttons(blocks, self.dimensions(), scale);
+            self.controls.pressed = None;
+        }
+        let hover = self.controls.hit(pointer).or_else(|| {
+            pointer.and_then(|point| blocks.iter().position(|b| b.bounds.contains(point)))
+        });
         if !self.dirty && !resized && self.hover == hover {
             return None;
         }
         self.hover = hover;
         self.dirty = false;
-        Some(render::draw(&self.image, blocks, hover, message, scale))
+        Some(render::draw(
+            &self.image,
+            blocks,
+            &self.controls.buttons,
+            hover,
+            message,
+            scale,
+        ))
     }
 
     pub fn expired(&self) -> bool {
@@ -138,6 +199,46 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn copy_requires_matching_press_and_release_and_allows_retry() {
+        let block = |x, text: &str| Block {
+            bounds: Rect {
+                x,
+                y: 40,
+                width: 80,
+                height: 30,
+            },
+            text: text.into(),
+        };
+        let mut inspector = Inspector {
+            image: Arc::new(RgbaImage::new(400, 180)),
+            state: State::Ready(vec![block(30, "one\n  two"), block(220, "other")]),
+            controls: Controls::default(),
+            dirty: true,
+            hover: None,
+        };
+        let frame = inspector.redraw(None, 1., false).unwrap();
+        let first = Some((122., 51.));
+        let second = Some((312., 51.));
+        assert_ne!(frame[(112, 40)], inspector.image[(112, 40)]);
+        let never = |_: &str| -> io::Result<()> { panic!("unexpected copy") };
+        assert!(inspector.primary(false, first, never));
+        assert!(!inspector.primary(true, first, never));
+        assert!(inspector.primary(false, second, never));
+        assert!(!inspector.primary(true, None, never));
+        assert!(inspector.primary(false, first, never));
+        assert!(!inspector.primary(true, first, never));
+        assert!(!inspector.primary(false, first, |_| Err(io::Error::other("offline"))));
+        assert!(inspector.redraw(first, 1., false).is_some());
+        assert!(!inspector.primary(true, first, never));
+        let mut copied = String::new();
+        assert!(inspector.primary(false, first, |s| {
+            copied.push_str(s);
+            Ok(())
+        }));
+        assert_eq!(copied, "one\n  two");
+    }
+
+    #[test]
     #[ignore = "requires tesseract and English language data"]
     fn failed_helper_retries_once_on_the_same_frame() {
         let (display, _peer) = UnixStream::pair().unwrap();
@@ -146,6 +247,7 @@ mod tests {
         let mut inspector = Inspector {
             image,
             state,
+            controls: Controls::default(),
             hover: None,
             dirty: false,
         };

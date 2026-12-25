@@ -69,7 +69,7 @@ unchanged. A possible extension is Ctrl+A to select all recognized text.
 | Recognition | PP-OCRv5 Mobile, ncnn, Tesseract 5 fallback | Local OCR with text geometry                    |
 | Images      | image                                            | Decode portal images and convert pixel formats                 |
 | Drawing     | Cairo and Pango                                  | Outlines, highlights and Unicode text layout                   |
-| Clipboard   | GDK Clipboard                                    | Publish text and track ownership                               |
+| Clipboard   | `xclip` on X11, `wl-copy` on Wayland             | Serve copied UTF-8 text after dismissal                               |
 | Concurrency | std::thread and GLib                             | Run OCR off the UI thread and deliver results                  |
 | Diagnostics | thiserror and tracing                            | Typed errors and timing measurements                           |
 
@@ -265,12 +265,15 @@ On X11 and Wayland a process may need to keep serving clipboard contents after
 the window closes. Exiting immediately can make a later paste fail. See
 [Linux clipboard ownership](https://docs.rs/arboard/latest/arboard/trait.SetExtLinux.html).
 
-Publish plain text with GDK while the overlay has focus. Request persistence
-where supported. If necessary, keep the application event loop alive with only
-the copied text until another owner takes over or persistence is established.
-Track
-[local ownership](https://docs.gtk.org/gdk4/method.Clipboard.is_local.html) and
-release the application when it is safe to exit.
+M4 sends the selected block as UTF-8 through a pipe to `xclip -selection clipboard`
+on X11 or `wl-copy --type text/plain;charset=utf-8` on Wayland. The helper
+serves subsequent paste requests in the background until another owner takes
+over. Pixyank can release its screenshot and exit after the helper starts
+successfully. If publication fails, keep the overlay open for another attempt.
+
+The button layout uses screenshot coordinates for both drawing and hit testing.
+A primary click must start and end on the same button to copy. The Wayland
+backend maps each event through the scale and offsets of the displayed frame.
 
 ## Performance and validation
 

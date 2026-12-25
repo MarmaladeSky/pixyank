@@ -1,12 +1,82 @@
 mod text;
 
-use crate::ocr::Block;
+use crate::{ocr::Block, windows::Rect as Bounds};
 use image::RgbaImage;
 use tiny_skia::{Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
+
+// Lay out once per frame size. Rendering and input share the exact same boxes.
+pub fn buttons(blocks: &[Block], (w, h): (u32, u32), scale: f32) -> Vec<Bounds> {
+    let side = ((22. * scale).round() as u32).clamp(1, w.min(h));
+    let gap = (2. * scale).ceil() as u32;
+    let mut placed = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let b = block.bounds;
+        let right = b.x + b.width;
+        let bottom = b.y + b.height;
+        let y = b.y.saturating_sub(side.saturating_sub(b.height) / 2);
+        let x = right.saturating_sub(side);
+        let candidates = [
+            (right + gap, y),
+            (b.x.saturating_sub(side + gap), y),
+            (x, b.y.saturating_sub(side + gap)),
+            (x, bottom + gap),
+            (x, y),
+            (b.x, y),
+        ];
+        let button = candidates
+            .into_iter()
+            .map(|(x, y)| Bounds {
+                x: x.min(w - side),
+                y: y.min(h - side),
+                width: side,
+                height: side,
+            })
+            .min_by_key(|r| {
+                (
+                    placed.iter().filter(|&&other| r.intersects(other)).count(),
+                    blocks.iter().any(|other| r.intersects(other.bounds)),
+                )
+            })
+            .unwrap();
+        placed.push(button);
+    }
+    placed
+}
+
+fn copy_icon(canvas: &mut PixmapMut, button: Bounds, active: bool) {
+    let unit = button.width as f32 / 22.;
+    let square = |offset: f32, side: f32| {
+        Rect::from_xywh(
+            button.x as f32 + offset * unit,
+            button.y as f32 + offset * unit,
+            side * unit,
+            side * unit,
+        )
+        .unwrap()
+    };
+    let mut paint = Paint::default();
+    let mut fill = |offset, side, [r, g, b]: [u8; 3]| {
+        paint.set_color_rgba8(r, g, b, 255);
+        canvas.fill_rect(square(offset, side), &paint, Transform::identity(), None);
+    };
+    let ink = [12, 24, 40];
+    let accent = if active {
+        [255, 202, 74]
+    } else {
+        [54, 222, 231]
+    };
+    fill(0., 22., accent);
+    fill(1., 20., ink);
+    for offset in [4., 8.] {
+        fill(offset, 10., accent);
+        fill(offset + 1.5, 7., ink);
+    }
+}
 
 pub fn draw(
     image: &RgbaImage,
     blocks: &[Block],
+    buttons: &[Bounds],
     hover: Option<usize>,
     message: Option<&str>,
     scale: f32,
@@ -56,8 +126,14 @@ pub fn draw(
             );
         }
     }
+    for (i, &button) in buttons.iter().enumerate() {
+        copy_icon(&mut canvas, button, hover == Some(i));
+    }
     if let Some(label) = message.or_else(|| hover.map(|i| blocks[i].text.as_str())) {
         preview(&mut canvas, label, anchor, scale);
+        if let Some(i) = hover {
+            copy_icon(&mut canvas, buttons[i], true);
+        }
     }
     pixels
 }
@@ -115,6 +191,27 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn scaled_buttons_avoid_adjacent_blocks_and_stay_on_screen() {
+        let blocks = [180, 260].map(|x| Block {
+            bounds: Bounds {
+                x,
+                y: 100,
+                width: 60,
+                height: 20,
+            },
+            text: String::new(),
+        });
+        let buttons = buttons(&blocks, (320, 120), 2.);
+        assert_eq!(buttons.len(), blocks.len());
+        assert!(!buttons[0].intersects(buttons[1]));
+        for b in buttons {
+            assert_eq!(b.width, 44);
+            assert!(b.x + b.width <= 320 && b.y + b.height <= 120);
+            assert!(blocks.iter().all(|block| !b.intersects(block.bounds)));
+        }
+    }
+
+    #[test]
     #[ignore = "requires tesseract and English language data"]
     fn recognize_small_text_on_both_backgrounds() {
         let mut image = RgbaImage::from_pixel(480, 120, Rgba([22, 25, 28, 255]));
@@ -165,8 +262,9 @@ mod tests {
             .finish()
             .unwrap();
         assert_eq!(blocks.len(), 2, "{blocks:?}");
-        let outlines = draw(&image, &blocks, None, None, 1.);
-        let hovered = draw(&image, &blocks, Some(1), None, 1.);
+        let buttons = buttons(&blocks, image.dimensions(), 1.);
+        let outlines = draw(&image, &blocks, &buttons, None, None, 1.);
+        let hovered = draw(&image, &blocks, &buttons, Some(1), None, 1.);
         assert!(outlines != *image);
         assert!(hovered != outlines);
         assert_eq!(

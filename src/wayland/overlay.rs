@@ -1,5 +1,5 @@
 use super::Result;
-use crate::inspect::Inspector;
+use crate::{inspect::Inspector, session::copy_wayland};
 use image::{DynamicImage, GenericImageView, RgbaImage, imageops};
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::{fs::File, io::Write, os::fd::AsFd};
@@ -24,6 +24,7 @@ struct Overlay {
     configured: bool,
     dismissed: bool,
     pointer: Option<(f64, f64)>,
+    primary: Vec<(bool, Option<(f64, f64)>)>,
 }
 
 pub fn show(
@@ -64,8 +65,16 @@ pub fn show(
         if state.dismissed || inspector.expired() {
             return Ok(inspector.finish()?);
         }
+        let original = inspector.dimensions();
+        // Several pointer events can arrive together. Use each event's position
+        // and the size of the frame that was actually on screen.
+        for (down, pointer) in state.primary.drain(..) {
+            let (point, _) = map_pointer(pointer, original, drawn.unwrap_or(original));
+            if inspector.primary(down, point, copy_wayland) {
+                return Ok(inspector.finish()?);
+            }
+        }
         if state.configured {
-            let original = inspector.dimensions();
             let size = match state.size {
                 (w, h) if w > 0 && h > 0 => (w as u32, h as u32),
                 _ => original,
@@ -289,7 +298,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Overlay {
             } => state.pointer = Some((surface_x, surface_y)),
             Leave { .. } => state.pointer = None,
             Button {
-                button: 0x110..=0x112,
+                button: 0x110,
+                state: Value(action),
+                ..
+            } => state
+                .primary
+                .push((action == wl_pointer::ButtonState::Pressed, state.pointer)),
+            Button {
+                button: 0x111..=0x112,
                 state: Value(wl_pointer::ButtonState::Released),
                 ..
             } => state.dismissed = true,

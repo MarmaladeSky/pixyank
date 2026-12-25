@@ -1,6 +1,6 @@
 # pixyank implementation plan
 
-M1–M3 have implementations for desktop testing. M4 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
+M1–M4 have implementations for desktop testing. M5 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
 
 ## Manual test setup
 
@@ -86,6 +86,8 @@ with a floating window obscuring the middle of a line.
 **Check** that the screenshot appears before recognition finishes. Each block should have a distinct aligned outline. Hover over each to verify the preview, including `827491` and the line break. Press Esc during recognition and confirm that late results never reopen the overlay. On a blank desktop, expect a brief no-text message and dismissal.
 
 ## M4 — Copy a whole block with one click
+
+**Setup** — The flake includes both clipboard helpers. Standalone builds need `xclip` on X11 or `wl-copy` from `wl-clipboard` on Wayland on the shortcut’s PATH.
 
 **Launch** with the shortcut. Click the first block’s copy button, wait for dismissal, then paste into another application.
 

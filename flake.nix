@@ -56,7 +56,9 @@
         in
         {
           inherit pkgs tesseract;
-          ocr = {
+          tools = {
+            PIXYANK_XCLIP = "${pkgs.xclip}/bin/xclip";
+            PIXYANK_WL_COPY = "${pkgs.wl-clipboard}/bin/wl-copy";
             PIXYANK_NCNN = "${helper}/bin/pixyank-ppocr";
             PIXYANK_TESSERACT = lib.getExe tesseract;
           };
@@ -67,7 +69,7 @@
       packages = forEachSystem (
         system:
         let
-          inherit (perSystem.${system}) pkgs ocr;
+          inherit (perSystem.${system}) pkgs tools;
         in
         {
           vulkan = self.packages.${system}.pixyank;
@@ -88,8 +90,13 @@
             };
             cargoLock.lockFile = ./Cargo.lock;
 
-            # Embed both executables so desktop shortcuts need no shell setup.
-            inherit (ocr) PIXYANK_NCNN PIXYANK_TESSERACT;
+            # Embed the executable paths so desktop shortcuts need no shell setup.
+            inherit (tools)
+              PIXYANK_NCNN
+              PIXYANK_TESSERACT
+              PIXYANK_XCLIP
+              PIXYANK_WL_COPY
+              ;
             preCheck = "export PIXYANK_NCNN_CPU=1";
             checkFlags = [ "--include-ignored" ];
 
@@ -123,7 +130,7 @@
       devShells = forEachSystem (
         system:
         let
-          inherit (perSystem.${system}) pkgs tesseract ocr;
+          inherit (perSystem.${system}) pkgs tesseract tools;
         in
         {
           default = pkgs.mkShell {
@@ -134,7 +141,12 @@
               clippy
               tesseract
             ];
-            inherit (ocr) PIXYANK_NCNN PIXYANK_TESSERACT;
+            inherit (tools)
+              PIXYANK_NCNN
+              PIXYANK_TESSERACT
+              PIXYANK_XCLIP
+              PIXYANK_WL_COPY
+              ;
           };
         }
       );

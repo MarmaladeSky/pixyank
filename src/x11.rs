@@ -1,4 +1,4 @@
-use crate::{inspect::Inspector, windows::Windows};
+use crate::{inspect::Inspector, session::copy_x11, windows::Windows};
 use image::{Rgba, RgbaImage};
 use std::error::Error;
 use x11rb::image::{BitsPerPixel, ColorComponent, Image, ImageOrder, PixelLayout};
@@ -84,7 +84,14 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
         match event {
             Event::EnterNotify(e) => pointer = Some((e.event_x.into(), e.event_y.into())),
             Event::MotionNotify(e) => pointer = Some((e.event_x.into(), e.event_y.into())),
-            Event::ButtonRelease(button) if matches!(button.detail, 1..=3) => break,
+            Event::ButtonPress(e) | Event::ButtonRelease(e) if e.detail == 1 => {
+                pointer = Some((e.event_x.into(), e.event_y.into()));
+                let down = e.response_type & 0x7f == BUTTON_PRESS_EVENT;
+                if inspector.primary(down, pointer, copy_x11) {
+                    break;
+                }
+            }
+            Event::ButtonRelease(e) if matches!(e.detail, 2 | 3) => break,
             Event::KeyPress(key) => {
                 let mapping = conn.get_keyboard_mapping(key.detail, 1)?.reply()?;
                 if mapping.keysyms.first() == Some(&ESCAPE) {
