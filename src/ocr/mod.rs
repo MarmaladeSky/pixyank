@@ -41,6 +41,8 @@ impl Job {
         command
             .arg(image.width().to_string())
             .arg(image.height().to_string());
+        #[cfg(test)]
+        command.env("PIXYANK_NCNN_CPU", "1");
         if !diagnostics {
             command.stderr(Stdio::null());
         }
@@ -236,6 +238,58 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hacker_news(engine: Engine) -> io::Result<()> {
+        let image = Arc::new(
+            image::open("tests/fixtures/hacker_news_in_browser.png")
+                .map_err(io::Error::other)?
+                .into_rgba8(),
+        );
+        let frame = (0, 0, 3840, 2160);
+        let windows = Windows::project(frame, [frame], image.dimensions()).unwrap();
+        let mut job = match engine {
+            Engine::Tesseract => Job::tesseract(image, windows)?,
+            Engine::Ncnn => Job::ncnn(
+                &helper().expect("Set PIXYANK_NCNN or run inside nix develop"),
+                true,
+                image,
+                windows,
+            )?,
+        };
+
+        // Ignore browser controls and the site navigation above the stories.
+        let mut stories = job.finish()?;
+        stories.retain(|block| block.bounds.y >= 250);
+        assert_eq!(stories.len(), 21, "{stories:#?}");
+        for (i, story) in stories.iter().enumerate() {
+            let y = 285. + 91. * i as f64;
+            let [title, metadata] = story.text.lines().collect::<Vec<_>>()[..] else {
+                panic!("Expected a title and metadata in {story:?}");
+            };
+            assert!(
+                !title.is_empty() && metadata.contains("points"),
+                "{story:?}"
+            );
+            assert!(story.bounds.contains((420., y)), "{story:?}");
+            assert!(story.bounds.contains((420., y + 38.)), "{story:?}");
+        }
+        for pair in stories.windows(2) {
+            assert!(!pair[0].bounds.intersects(pair[1].bounds), "{pair:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the PP-OCRv5 helper and models"]
+    fn hacker_news_ppocr() -> io::Result<()> {
+        hacker_news(Engine::Ncnn)
+    }
+
+    #[test]
+    #[ignore = "requires tesseract and English language data"]
+    fn hacker_news_tesseract() -> io::Result<()> {
+        hacker_news(Engine::Tesseract)
+    }
 
     #[test]
     fn grayscale_stream_preserves_edges_and_inverts_dark_frames() {

@@ -63,6 +63,12 @@ After each dismissal, verify that the live clock advances, the previous applicat
 - For standalone Cargo builds, set `PIXYANK_NCNN` to the helper path and provide `tesseract` with English data on PATH or via `PIXYANK_TESSERACT`. Launch settings override build-time paths.
 - Run `cargo test --locked -- --include-ignored` in the same build environment to include local OCR tests.
 
+Run `nix develop -c cargo test --locked hacker_news -- --ignored` to check
+`tests/fixtures/hacker_news_in_browser.png` with both OCR engines on the CPU.
+The tests expect 21 non-overlapping story blocks in reading order, each
+containing a headline and its metadata. Browser controls and site navigation
+are excluded. The flake also runs these tests during the package build.
+
 **Window geometry** is detected automatically. X11 uses the window tree.
 Wayland checks Sway, Hyprland, Plasma and the optional GNOME Shell extension
 in sequence. If none supplies usable geometry, expect separate boxes for each detected line with PP-OCRv5 or each word with Tesseract.

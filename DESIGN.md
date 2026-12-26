@@ -181,10 +181,18 @@ Group OCR words only when their combined bounds fit inside a single visible
 window, including the space between the words. Check the frontmost window
 first when stacking order is available. Otherwise treat every intersecting
 edge as a possible boundary. This can split a block behind a floating window.
-Apply outline padding only when it passes the same check.
+Merge overlapping or nearby fragments before drawing outlines. Allow roughly
+two and a half text heights horizontally and one vertically, capped at 28 and 24 screenshot
+pixels respectively. Join touching padded outlines as well. Recheck the full
+rectangle after each merge, including any newly enclosed gaps. Order fragments
+left to right within rows and preserve line breaks between rows. Each resulting
+block has one copy button. In lists, keep a smaller caption with its headline
+and start a new block when the next headline returns to the left margin.
+Include detached list numbers with the corresponding title. Limit vertical
+padding to leave space between items and stay within the same visible window.
 
-Keep words outside known windows separate. Without a usable layout, show
-individual words throughout the screenshot. Omit a single OCR token that
+Keep detections outside known windows separate. Without a usable layout, show
+individual PP-OCRv5 lines or Tesseract words. Omit a single OCR token that
 straddles a known boundary because TSV cannot divide its text reliably.
 
 ## Program structure

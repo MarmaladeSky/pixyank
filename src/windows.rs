@@ -10,20 +10,43 @@ pub struct Rect {
 }
 
 impl Rect {
+    const PADDING: u32 = 5;
+
     pub fn contains(self, (x, y): (f64, f64)) -> bool {
         (self.x as f64..self.right() as f64).contains(&x)
             && (self.y as f64..self.bottom() as f64).contains(&y)
     }
 
-    pub fn padded(self, (width, height): (u32, u32)) -> Self {
-        let x = self.x.saturating_sub(5);
-        let y = self.y.saturating_sub(5);
-        Self {
+    pub fn padded(
+        self,
+        (width, height): (u32, u32),
+        neighbors: &[Self],
+        windows: &Windows,
+    ) -> Self {
+        let x = self.x.saturating_sub(Self::PADDING);
+        let y = self.y.saturating_sub(Self::PADDING);
+        let mut padded = Self {
             x,
             y,
-            width: self.right().saturating_add(5).min(width) - x,
-            height: self.bottom().saturating_add(5).min(height) - y,
+            width: self.right().saturating_add(Self::PADDING).min(width) - x,
+            height: self.bottom().saturating_add(Self::PADDING).min(height) - y,
+        };
+        if windows.coverage(padded) != Coverage::Inside {
+            return self;
         }
+        // Leave a visible gap between stacked items, without clipping their text.
+        let padding = neighbors
+            .iter()
+            .filter(|r| r.x < self.right() && self.x < r.right())
+            .filter_map(|r| {
+                r.y.checked_sub(self.bottom())
+                    .or_else(|| self.y.checked_sub(r.bottom()))
+            })
+            .map(|gap| gap.saturating_sub(1) / 2)
+            .fold(Self::PADDING, u32::min);
+        padded.y = self.y.saturating_sub(padding);
+        padded.height = self.bottom().saturating_add(padding).min(height) - padded.y;
+        padded
     }
 
     fn right(self) -> u32 {
@@ -42,6 +65,22 @@ impl Rect {
             width: self.right().max(other.right()) - x,
             height: self.bottom().max(other.bottom()) - y,
         }
+    }
+
+    pub fn near(self, other: Self) -> bool {
+        // Allow wider gaps between labels than between rows. Always join
+        // touching outlines, but cap the reach of tall paragraphs.
+        let height = self.height.min(other.height).min(24);
+        let dx = self
+            .x
+            .max(other.x)
+            .saturating_sub(self.right().min(other.right()));
+        let dy = self
+            .y
+            .max(other.y)
+            .saturating_sub(self.bottom().min(other.bottom()));
+        dx <= (5 * height).div_ceil(2).clamp(2 * Self::PADDING, 28)
+            && dy <= height.max(2 * Self::PADDING)
     }
 
     pub fn intersects(self, other: Self) -> bool {
