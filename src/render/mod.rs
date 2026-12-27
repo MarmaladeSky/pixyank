@@ -4,43 +4,157 @@ use crate::{ocr::Block, windows::Rect as Bounds};
 use image::RgbaImage;
 use tiny_skia::{Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
 
-// Lay out once per frame size. Rendering and input share the exact same boxes.
-pub fn buttons(blocks: &[Block], (w, h): (u32, u32), scale: f32) -> Vec<Bounds> {
-    let side = ((22. * scale).round() as u32).clamp(1, w.min(h));
-    let gap = (2. * scale).ceil() as u32;
-    let mut placed = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let b = block.bounds;
-        let right = b.x + b.width;
-        let bottom = b.y + b.height;
-        let y = b.y.saturating_sub(side.saturating_sub(b.height) / 2);
-        let x = right.saturating_sub(side);
-        let candidates = [
-            (right + gap, y),
-            (b.x.saturating_sub(side + gap), y),
-            (x, b.y.saturating_sub(side + gap)),
-            (x, bottom + gap),
-            (x, y),
-            (b.x, y),
-        ];
-        let button = candidates
-            .into_iter()
-            .map(|(x, y)| Bounds {
-                x: x.min(w - side),
-                y: y.min(h - side),
-                width: side,
-                height: side,
-            })
-            .min_by_key(|r| {
-                (
-                    placed.iter().filter(|&&other| r.intersects(other)).count(),
-                    blocks.iter().any(|other| r.intersects(other.bounds)),
-                )
-            })
-            .unwrap();
-        placed.push(button);
+pub struct Layout {
+    outputs: Vec<Bounds>,
+    pub buttons: Vec<Bounds>,
+    pub notice: Bounds,
+}
+
+impl Layout {
+    pub fn new(size: (u32, u32), outputs: &[Bounds]) -> Self {
+        Self {
+            buttons: Vec::new(),
+            outputs: outputs.to_vec(),
+            notice: outputs.first().copied().unwrap_or(Bounds::full(size)),
+        }
     }
-    placed
+
+    pub fn hit(&self, point: Option<(f64, f64)>) -> Option<usize> {
+        let point = point?;
+        self.buttons
+            .iter()
+            .rposition(|button| button.contains(point))
+    }
+
+    pub fn screen(&self, block: &Block) -> Bounds {
+        let b = block.bounds;
+        self.outputs
+            .iter()
+            .copied()
+            .find(|r| r.contains((b.x.into(), b.y.into())))
+            .unwrap_or(self.notice)
+    }
+
+    // Lay out once per frame size. Rendering and input share the exact same boxes.
+    pub fn place_buttons(&mut self, blocks: &[Block], scale: f32) {
+        let gap = (2. * scale).ceil() as u32;
+        let mut placed = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let area = self.screen(block);
+            let side = ((22. * scale).round() as u32).clamp(1, area.width.min(area.height));
+            let b = block.bounds;
+            let right = b.x + b.width;
+            let bottom = b.y + b.height;
+            let y = b.y.saturating_sub(side.saturating_sub(b.height) / 2);
+            let x = right.saturating_sub(side);
+            let candidates = [
+                (right + gap, y),
+                (b.x.saturating_sub(side + gap), y),
+                (x, b.y.saturating_sub(side + gap)),
+                (x, bottom + gap),
+                (x, y),
+                (b.x, y),
+            ];
+            let button = candidates
+                .into_iter()
+                .map(|(x, y)| Bounds {
+                    x: x.clamp(area.x, area.x + area.width - side),
+                    y: y.clamp(area.y, area.y + area.height - side),
+                    width: side,
+                    height: side,
+                })
+                .min_by_key(|r| {
+                    (
+                        placed.iter().filter(|&&other| r.intersects(other)).count(),
+                        blocks.iter().any(|other| r.intersects(other.bounds)),
+                    )
+                })
+                .unwrap();
+            placed.push(button);
+        }
+        self.buttons = placed;
+    }
+
+    pub fn draw(
+        &self,
+        image: &RgbaImage,
+        blocks: &[Block],
+        hover: Option<usize>,
+        selection: Option<std::ops::Range<usize>>,
+        message: Option<&str>,
+        scale: f32,
+    ) -> RgbaImage {
+        let (w, h) = image.dimensions();
+        let mut pixels = image.clone();
+        let mut canvas = PixmapMut::from_bytes(&mut pixels, w, h).unwrap();
+        let mut paint = Paint::default();
+        let mut anchor = None;
+        for (i, block) in blocks.iter().enumerate() {
+            let b = block.bounds;
+            let active = hover == Some(i);
+            let width = if active { 3. } else { 1.5 };
+            let stroke = ((width + 2.) * scale).min(b.width.min(b.height) as f32 * 0.8);
+            let rect = Rect::from_xywh(
+                b.x as f32 + stroke / 2.,
+                b.y as f32 + stroke / 2.,
+                b.width as f32 - stroke,
+                b.height as f32 - stroke,
+            )
+            .unwrap();
+            let path = PathBuilder::from_rect(rect);
+            if active {
+                anchor = Some(rect);
+            }
+            for (weight, [r, g, b]) in [
+                (stroke, [12, 24, 40]),
+                (
+                    (width * scale).min(stroke),
+                    if active {
+                        [255, 202, 74]
+                    } else {
+                        [54, 222, 231]
+                    },
+                ),
+            ] {
+                paint.set_color_rgba8(r, g, b, 255);
+                canvas.stroke_path(
+                    &path,
+                    &paint,
+                    &Stroke {
+                        width: weight,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        for (i, &button) in self.buttons.iter().enumerate() {
+            copy_icon(&mut canvas, button, hover == Some(i));
+        }
+        let preview_text = hover.and_then(|i| {
+            let block = &blocks[i];
+            let Some(range) = selection else {
+                return Some(block.text.as_str());
+            };
+            paint.set_color_rgba8(45, 144, 255, 110);
+            for b in block.highlights(range.clone()) {
+                let rect = Rect::from_xywh(b.x as f32, b.y as f32, b.width as f32, b.height as f32)
+                    .unwrap();
+                canvas.fill_rect(rect, &paint, Transform::identity(), None);
+            }
+            let text = block.selected(range);
+            (!text.is_empty()).then_some(text)
+        });
+        if let Some(label) = message.or(preview_text) {
+            let area = hover.map_or(self.notice, |i| self.screen(&blocks[i]));
+            preview(&mut canvas, label, anchor, scale, area);
+            if let Some(i) = hover {
+                copy_icon(&mut canvas, self.buttons[i], true);
+            }
+        }
+        pixels
+    }
 }
 
 fn copy_icon(canvas: &mut PixmapMut, button: Bounds, active: bool) {
@@ -73,88 +187,10 @@ fn copy_icon(canvas: &mut PixmapMut, button: Bounds, active: bool) {
     }
 }
 
-pub fn draw(
-    image: &RgbaImage,
-    blocks: &[Block],
-    buttons: &[Bounds],
-    hover: Option<usize>,
-    selection: Option<std::ops::Range<usize>>,
-    message: Option<&str>,
-    scale: f32,
-) -> RgbaImage {
-    let (w, h) = image.dimensions();
-    let mut pixels = image.clone();
-    let mut canvas = PixmapMut::from_bytes(&mut pixels, w, h).unwrap();
-    let mut paint = Paint::default();
-    let mut anchor = None;
-    for (i, block) in blocks.iter().enumerate() {
-        let b = block.bounds;
-        let active = hover == Some(i);
-        let width = if active { 3. } else { 1.5 };
-        let stroke = ((width + 2.) * scale).min(b.width.min(b.height) as f32 * 0.8);
-        let rect = Rect::from_xywh(
-            b.x as f32 + stroke / 2.,
-            b.y as f32 + stroke / 2.,
-            b.width as f32 - stroke,
-            b.height as f32 - stroke,
-        )
-        .unwrap();
-        let path = PathBuilder::from_rect(rect);
-        if active {
-            anchor = Some(rect);
-        }
-        for (weight, [r, g, b]) in [
-            (stroke, [12, 24, 40]),
-            (
-                (width * scale).min(stroke),
-                if active {
-                    [255, 202, 74]
-                } else {
-                    [54, 222, 231]
-                },
-            ),
-        ] {
-            paint.set_color_rgba8(r, g, b, 255);
-            canvas.stroke_path(
-                &path,
-                &paint,
-                &Stroke {
-                    width: weight,
-                    ..Default::default()
-                },
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-    for (i, &button) in buttons.iter().enumerate() {
-        copy_icon(&mut canvas, button, hover == Some(i));
-    }
-    let preview_text = hover.and_then(|i| {
-        let block = &blocks[i];
-        let Some(range) = selection else {
-            return Some(block.text.as_str());
-        };
-        paint.set_color_rgba8(45, 144, 255, 110);
-        for b in block.highlights(range.clone()) {
-            let rect =
-                Rect::from_xywh(b.x as f32, b.y as f32, b.width as f32, b.height as f32).unwrap();
-            canvas.fill_rect(rect, &paint, Transform::identity(), None);
-        }
-        let text = block.selected(range);
-        (!text.is_empty()).then_some(text)
-    });
-    if let Some(label) = message.or(preview_text) {
-        preview(&mut canvas, label, anchor, scale);
-        if let Some(i) = hover {
-            copy_icon(&mut canvas, buttons[i], true);
-        }
-    }
-    pixels
-}
-
-fn preview(canvas: &mut PixmapMut, label: &str, anchor: Option<Rect>, scale: f32) {
-    let (w, h) = (canvas.width() as f32, canvas.height() as f32);
+fn preview(canvas: &mut PixmapMut, label: &str, anchor: Option<Rect>, scale: f32, area: Bounds) {
+    let (w, h) = (area.width as f32, area.height as f32);
+    let (left, top) = (area.x as f32, area.y as f32);
+    let scale = scale.min(w / 30.).min(h / 42.);
     let padding = 10. * scale;
     let columns = ((w - 2. * padding) / (10. * scale)).clamp(1., 80.) as usize;
     let rows = ((h - 2. * padding) / (22. * scale)).max(1.) as usize;
@@ -176,17 +212,17 @@ fn preview(canvas: &mut PixmapMut, label: &str, anchor: Option<Rect>, scale: f32
     let (x, y) = match anchor {
         Some(rect) => {
             let below = rect.bottom() + padding;
-            let y = if below + height <= h {
+            let y = if below + height <= top + h {
                 below
             } else {
                 rect.top() - height - padding
             };
             (rect.left(), y)
         }
-        None => ((w - width) / 2., padding),
+        None => (left + (w - width) / 2., top + padding),
     };
-    let x = x.min(w - width).max(0.);
-    let y = y.min(h - height).max(0.);
+    let x = x.min(left + w - width).max(left);
+    let y = y.min(top + h - height).max(top);
     let mut paint = Paint::default();
     paint.set_color_rgba8(15, 24, 39, 255);
     canvas.fill_rect(
@@ -218,7 +254,9 @@ mod tests {
                 "",
             )
         });
-        let buttons = buttons(&blocks, (320, 120), 2.);
+        let mut layout = Layout::new((320, 120), &[]);
+        layout.place_buttons(&blocks, 2.);
+        let buttons = layout.buttons;
         assert_eq!(buttons.len(), blocks.len());
         assert!(!buttons[0].intersects(buttons[1]));
         for b in buttons {
@@ -290,9 +328,10 @@ mod tests {
             .finish()
             .unwrap();
         assert_eq!(blocks.len(), 2, "{blocks:?}");
-        let buttons = buttons(&blocks, image.dimensions(), 1.);
-        let outlines = draw(&image, &blocks, &buttons, None, None, None, 1.);
-        let hovered = draw(&image, &blocks, &buttons, Some(1), None, None, 1.);
+        let mut layout = Layout::new(image.dimensions(), &[]);
+        layout.place_buttons(&blocks, 1.);
+        let outlines = layout.draw(&image, &blocks, None, None, None, 1.);
+        let hovered = layout.draw(&image, &blocks, Some(1), None, None, 1.);
         assert!(outlines != *image);
         assert!(hovered != outlines);
         assert_eq!(

@@ -81,34 +81,24 @@ pub fn hyprland(size: Size) -> Option<Windows> {
 }
 
 fn hypr_layout(monitors: &Value, clients: &Value, size: Size) -> Option<Windows> {
-    // Only use the monitor transform when there is one unambiguous output.
-    let [monitor] = monitors.as_array()?.as_slice() else {
-        return None;
-    };
-    let scale = monitor["scale"].as_f64()?;
-    if !scale.is_finite() || scale <= 0. {
-        return None;
-    }
-    let mut w = number(&monitor["width"])?;
-    let mut h = number(&monitor["height"])?;
-    if number(&monitor["transform"])? % 2 != 0 {
-        std::mem::swap(&mut w, &mut h);
-    }
-    let desktop = (
-        number(&monitor["x"])?,
-        number(&monitor["y"])?,
-        (w as f64 / scale).round() as i32,
-        (h as f64 / scale).round() as i32,
-    );
-    let active = number(&monitor["activeWorkspace"]["id"])?;
-    let special = number(&monitor["specialWorkspace"]["id"]);
+    let monitors = monitors.as_array()?;
+    let frames = monitors
+        .iter()
+        .map(monitor_frame)
+        .collect::<Option<Vec<_>>>()?;
+    let desktop = crate::windows::desktop(&frames)?;
+    let visible = monitors
+        .iter()
+        .flat_map(|m| [&m["activeWorkspace"]["id"], &m["specialWorkspace"]["id"]])
+        .filter_map(number)
+        .collect::<Vec<_>>();
     let mut frames = Vec::new();
     for client in clients.as_array()? {
         if client["mapped"] != true || client["hidden"] == true {
             continue;
         }
         let id = number(&client["workspace"]["id"])?;
-        if id != active && Some(id) != special && client["pinned"] != true {
+        if !visible.contains(&id) && client["pinned"] != true {
             continue;
         }
         frames.push((
@@ -119,6 +109,24 @@ fn hypr_layout(monitors: &Value, clients: &Value, size: Size) -> Option<Windows>
         ));
     }
     Windows::project(desktop, frames, size)
+}
+
+fn monitor_frame(monitor: &Value) -> Option<Frame> {
+    let scale = monitor["scale"].as_f64()?;
+    if !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let mut w = number(&monitor["width"])?;
+    let mut h = number(&monitor["height"])?;
+    if number(&monitor["transform"])? % 2 != 0 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    Some((
+        number(&monitor["x"])?,
+        number(&monitor["y"])?,
+        (w as f64 / scale).round() as i32,
+        (h as f64 / scale).round() as i32,
+    ))
 }
 
 #[cfg(test)]
@@ -146,6 +154,30 @@ mod tests {
             Coverage::CrossesEdge
         );
         assert_eq!(layout.coverage(Rect { x: 60, ..word }), Coverage::Inside);
+    }
+
+    #[test]
+    fn hyprland_projects_visible_workspaces_on_rotated_and_fractional_outputs() {
+        let monitors = json!([
+            {"width":100,"height":200,"scale":1,"transform":1,"x":-200,"y":0,"activeWorkspace":{"id":1}},
+            {"width":300,"height":150,"scale":1.5,"transform":0,"x":0,"y":0,"activeWorkspace":{"id":2}}
+        ]);
+        let clients = json!([
+            {"mapped":true,"workspace":{"id":1},"at":[-200,0],"size":[100,100]},
+            {"mapped":true,"workspace":{"id":2},"at":[100,0],"size":[100,100]}
+        ]);
+        let layout = hypr_layout(&monitors, &clients, (600, 150)).unwrap();
+        let at = |x| {
+            layout.coverage(Rect {
+                x,
+                y: 10,
+                width: 10,
+                height: 10,
+            })
+        };
+        assert_eq!(at(5), Coverage::Inside);
+        assert_eq!(at(300), Coverage::Unknown);
+        assert_eq!(at(580), Coverage::Inside);
     }
 
     #[test]

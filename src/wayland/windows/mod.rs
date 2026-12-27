@@ -6,10 +6,18 @@ use std::time::Duration;
 use zbus::blocking::connection::Builder;
 
 type Size = (u32, u32);
-type Provider = fn(Size) -> Option<Windows>;
+type Provider<'a> = &'a dyn Fn(Size) -> Option<Windows>;
 
-pub fn detect(size: Size) -> Windows {
-    first_match(size, &[ipc::sway, ipc::hyprland, plasma::query, gnome])
+pub fn detect(size: Size, desktop: Option<Frame>) -> Windows {
+    first_match(
+        size,
+        &[
+            &ipc::sway,
+            &ipc::hyprland,
+            &|size| plasma::query(size, desktop?),
+            &gnome,
+        ],
+    )
 }
 
 fn first_match(size: Size, providers: &[Provider]) -> Windows {
@@ -46,11 +54,11 @@ mod tests {
     #[test]
     fn skips_absent_or_incompatible_providers_and_stops_on_first_match() {
         let providers: &[Provider] = &[
-            |_| None,
-            |size| Windows::project((0, 0, 100, 50), [(0, 0, 10, 10)], size),
-            |size| Windows::project((0, 0, 100, 100), [(500, 500, 10, 10)], size),
-            |size| Windows::project((0, 0, 100, 100), [(0, 0, 50, 50)], size),
-            |_| panic!("must not query the next provider"),
+            &|_| None,
+            &|size| Windows::project((0, 0, 100, 50), [(0, 0, 10, 10)], size),
+            &|size| Windows::project((0, 0, 100, 100), [(500, 500, 10, 10)], size),
+            &|size| Windows::project((0, 0, 100, 100), [(0, 0, 50, 50)], size),
+            &|_| panic!("must not query the next provider"),
         ];
         let word = Rect {
             x: 10,

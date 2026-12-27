@@ -1,7 +1,7 @@
 use crate::{
     ocr::{Block, Job},
     render,
-    windows::{Rect, Windows},
+    windows::Windows,
 };
 use image::RgbaImage;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -40,20 +40,10 @@ impl Selection {
 
 #[derive(Default)]
 struct Controls {
-    buttons: Vec<Rect>,
     focus: Option<usize>,
     pressed: Option<usize>,
     selection: Option<Selection>,
     failed: bool,
-}
-
-impl Controls {
-    fn hit(&self, point: Option<(f64, f64)>) -> Option<usize> {
-        let point = point?;
-        self.buttons
-            .iter()
-            .rposition(|button| button.contains(point))
-    }
 }
 
 pub struct Inspector {
@@ -62,13 +52,16 @@ pub struct Inspector {
     controls: Controls,
     active: Option<usize>,
     dirty: bool,
+    layout: render::Layout,
 }
 
 impl Inspector {
     pub fn new(image: RgbaImage, windows: Windows) -> Self {
+        let layout = render::Layout::new(image.dimensions(), &windows.outputs);
         let image = Arc::new(image);
         let state = Self::recognize(&image, windows, crate::ocr::helper().as_deref());
         Self {
+            layout,
             image,
             state,
             controls: Controls::default(),
@@ -96,10 +89,6 @@ impl Inspector {
                 Some(e),
             ),
         }
-    }
-
-    pub fn dimensions(&self) -> (u32, u32) {
-        self.image.dimensions()
     }
 
     pub fn pointer_moved(&mut self) {
@@ -151,7 +140,7 @@ impl Inspector {
             return false;
         }
         self.controls.focus = None;
-        let hit = self.controls.hit(point);
+        let hit = self.layout.hit(point);
         if down {
             self.controls.pressed = hit;
             self.controls.failed = false;
@@ -204,6 +193,7 @@ impl Inspector {
         match copy(text) {
             Ok(()) => {
                 self.controls = Controls::default();
+                self.layout.notice = self.layout.screen(block);
                 self.state = State::Copied(None);
             }
             Err(error) => {
@@ -232,15 +222,15 @@ impl Inspector {
             State::Copied(_) => (&[], Some("Copied to clipboard")),
             State::Notice(text, ..) => (&[], Some(*text)),
         };
-        if resized || self.controls.buttons.len() != blocks.len() {
-            self.controls.buttons = render::buttons(blocks, self.dimensions(), scale);
+        if resized || self.layout.buttons.len() != blocks.len() {
+            self.layout.place_buttons(blocks, scale);
             self.controls.pressed = None;
         }
         let selection = self.controls.selection.as_ref();
         let active = selection
             .map(|s| s.block)
             .or(self.controls.focus)
-            .or_else(|| self.controls.hit(pointer))
+            .or_else(|| self.layout.hit(pointer))
             .or_else(|| {
                 pointer.and_then(|point| blocks.iter().position(|b| b.bounds.contains(point)))
             });
@@ -249,10 +239,9 @@ impl Inspector {
         }
         self.active = active;
         self.dirty = false;
-        Some(render::draw(
+        Some(self.layout.draw(
             &self.image,
             blocks,
-            &self.controls.buttons,
             active,
             selection.map(Selection::range),
             message,
@@ -317,6 +306,7 @@ impl Inspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::Rect;
     use image::Rgba;
     use std::os::unix::net::UnixStream;
 
@@ -333,6 +323,7 @@ mod tests {
             )
         };
         Inspector {
+            layout: render::Layout::new((400, 180), &[]),
             image: Arc::new(RgbaImage::new(400, 180)),
             state: State::Ready(vec![block(30, "one\n  two"), block(220, "other")]),
             controls: Controls::default(),
@@ -359,9 +350,8 @@ mod tests {
     fn assert_confirmation(inspector: &mut Inspector) {
         assert!(matches!(inspector.state, State::Copied(None)));
         let frame = inspector.redraw(Some((45., 51.)), 1., false).unwrap();
-        let expected = render::draw(
+        let expected = inspector.layout.draw(
             &inspector.image,
-            &[],
             &[],
             None,
             None,
@@ -372,6 +362,29 @@ mod tests {
         inspector.shortcut(Shortcut::Copy, |_| unreachable!());
         assert!(!inspector.primary(false, None, |_| unreachable!()));
         assert!(inspector.redraw(None, 1., false).is_none());
+    }
+
+    #[test]
+    fn confirmation_stays_on_the_screen_of_the_copied_block() {
+        let mut inspector = ready();
+        let left = Rect::full((200, 180));
+        let right = Rect {
+            x: 200,
+            y: 20,
+            height: 160,
+            ..left
+        };
+        inspector.layout = render::Layout::new((400, 180), &[left, right]);
+        inspector.shortcut(Shortcut::Previous, |_| unreachable!());
+        inspector.shortcut(Shortcut::Copy, |_| Ok(()));
+        let frame = inspector.redraw(None, 1., false).unwrap();
+        assert_ne!(frame[(300, 31)], inspector.image[(300, 31)]);
+        assert!(
+            frame
+                .enumerate_pixels()
+                .all(|(x, y, p)| right.contains((x.into(), y.into()))
+                    || *p == inspector.image[(x, y)])
+        );
     }
 
     #[test]
@@ -530,12 +543,62 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "ten headless 1080p sessions with local OCR, run alone in release mode"]
+    fn repeated_sessions() -> io::Result<()> {
+        let image = image::open("tests/fixtures/hacker_news_in_browser.png")
+            .map_err(io::Error::other)?
+            .resize_exact(1920, 1080, image::imageops::FilterType::Triangle)
+            .into_rgba8();
+        let desktop = (0, 0, 1920, 1080);
+        let windows = Windows::project(desktop, [desktop], image.dimensions()).unwrap();
+        let (display, _peer) = UnixStream::pair()?;
+        for run in 1..=10 {
+            let frame = image.clone();
+            let start = Instant::now();
+            let mut inspector = Inspector::new(frame, windows.clone());
+            let screenshot = Arc::downgrade(&inspector.image);
+            drop(inspector.redraw(None, 1., true).unwrap());
+            let first = start.elapsed();
+            while matches!(inspector.state, State::Recognizing(..)) {
+                inspector.wait(&display)?;
+            }
+            let ready = start.elapsed();
+            let State::Ready(ref blocks) = inspector.state else {
+                panic!("no OCR results")
+            };
+            assert!(blocks.len() > 1);
+            let start = Instant::now();
+            for _ in 0..10 {
+                inspector.shortcut(Shortcut::Next, |_| unreachable!());
+                drop(inspector.redraw(None, 1., false).unwrap());
+                assert!(inspector.redraw(None, 1., false).is_none());
+            }
+            let redraw = start.elapsed() / 10;
+            inspector.finish()?;
+            assert!(screenshot.upgrade().is_none());
+            let count = |path| std::fs::read_dir(path).map(|entries| entries.count()).ok();
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let rss = status
+                .lines()
+                .find(|l| l.starts_with("VmRSS"))
+                .unwrap_or("");
+            eprintln!(
+                "run {run}: frame {first:?}, ready {ready:?}, redraw {redraw:?}, fds {:?}, tasks {:?}, {rss}",
+                count("/proc/self/fd"),
+                count("/proc/self/task")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires tesseract and English language data"]
     fn failed_helper_retries_once_on_the_same_frame() {
         let (display, _peer) = UnixStream::pair().unwrap();
         let image = Arc::new(RgbaImage::from_pixel(320, 240, Rgba([255; 4])));
         let state = Inspector::recognize(&image, Windows::default(), Some("false".as_ref()));
         let mut inspector = Inspector {
+            layout: render::Layout::new(image.dimensions(), &[]),
             image,
             state,
             controls: Controls::default(),

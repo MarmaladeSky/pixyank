@@ -1,6 +1,6 @@
 # pixyank implementation plan
 
-M1–M7 have implementations for desktop testing. M8 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
+M1–M8 have implementations for desktop testing. M9 covers installation on clean systems. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
 
 ## Manual test setup
 
@@ -130,9 +130,36 @@ Run `cargo test --locked session::tests` to check clipboard helper exit handling
 
 **Launch** with `cargo build --release` followed by `./target/release/pixyank`. Bind the release binary for shortcut tests.
 
-**Check** at 100% and 200% scaling, fractional scaling where available and across two displays with different scales. Place test blocks near opposite edges. Verify that outlines, copy buttons and drag endpoints align. If display layout is unavailable, verify the fitted screenshot still allows accurate selection.
+**Desktop checks** — Repeat on X11 and Wayland at 100%, 125%, 150% and 200%.
+Then place a 100% display beside a 200% display, offset vertically. Test text
+near the outer corners and on either side of the seam. Check the following.
 
-**Measure** cold and warm launches against the [performance targets in DESIGN.md](DESIGN.md#performance-and-validation) using release timing diagnostics. Record CPU, resolution, desktop, backend and timings. Separate permission wait time from processing. Repeat ten sessions and check for accumulating windows, workers or retained screenshot buffers.
+- Every output shows the corresponding part of the frozen desktop when the
+  compositor exposes compatible geometry. For missing or ambiguous Wayland
+  layouts, verify selection on the single fitted image, including its edges.
+- Tab across the seam. Verify that buttons, previews and the copy confirmation
+  stay on the same output as the selected block.
+- Drag over the same six digits on each display, in both directions. Paste
+  after each copy. A block must never combine text from different outputs.
+
+**Headless checks** — Run the release tests below with the desktop idle.
+
+```sh
+nix develop -c cargo test --locked --release repeated_sessions -- --ignored --nocapture --test-threads=1
+```
+
+This measures ten sessions on a 1080p version of the Hacker News fixture.
+PP-OCRv5 runs on the CPU in tests. Each session starts a fresh helper.
+Compare the first run with the next nine. Check time to the first rendered
+frame, time to OCR readiness, mean time over ten focus redraws, open file
+descriptors, thread count and resident memory. Each session must release its
+screenshot. The test excludes display I/O, portal prompts and clipboard access.
+
+**Live measurements** — Compare cold and warm launches with the
+[performance targets in DESIGN.md](DESIGN.md#performance-and-validation).
+Record CPU, resolution, desktop, backend and timings. Separate permission
+wait time from capture, rendering and clipboard publication. Repeat ten
+sessions and check for accumulating windows, workers or screenshot buffers.
 
 ## M9 — Install and run on AMD64 and ARM64
 

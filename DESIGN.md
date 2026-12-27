@@ -2,8 +2,8 @@
 
 pixyank — Capture text from anywhere at your screen
 
-Through M7, pixyank supports capture, recognition, whole-block copying, mouse
-selection, copy confirmation and clipboard retries on X11 and Wayland.
+Through M8, pixyank supports capture, recognition, whole-block copying, mouse
+selection, clipboard retries and multi-display overlays on X11 and Wayland.
 
 ## Goals
 
@@ -117,26 +117,27 @@ failures without changing the clipboard or desktop configuration.
 
 ### Overlay and coordinates
 
-Defer GTK4 until the interactive UI needs it. The planned fullscreen window
-uses a custom drawing area. Draw the frozen screenshot first, followed by
-dimming and block boundaries, selection
-highlights, focus and copy controls, then the confirmation. A frozen image keeps
-geometry stable even if the underlying application changes. No continuous
-capture is needed.
+Keep one frozen image, one OCR job and one selection across all outputs.
+Store OCR bounds and button hit targets in screenshot pixels. Constrain
+grouping, controls and previews to the output containing the text. Place
+the copy confirmation at the top center of that output.
 
-[Fullscreen placement](https://docs.gtk.org/gtk4/method.Window.fullscreen_on_monitor.html)
-and keyboard focus depend on the window manager or compositor. Verify both on
-GNOME, KDE Plasma and a tiling Wayland compositor.
+On X11, use RandR monitor rectangles when they match the root pixmap.
+Coordinates already refer to root pixels. If monitor data is unavailable,
+keep the root-sized overlay.
 
-Store recognition geometry in screenshot pixels. Use one reversible
-`DisplayMapping` for drawing and pointer hit testing. Account for image offsets,
-viewport size, scaling and any OCR preprocessing. A 3840 × 2160 image displayed
-at 200% scaling can occupy 1920 × 1080 logical units.
+On Wayland, read logical rectangles from xdg-output. Project the edges of
+each rectangle into the screenshot using the combined desktop bounds,
+including negative origins and vertical offsets. When the layout matches
+the image and wp_viewporter is available, request one fullscreen surface
+per output. Give each surface a separate buffer referencing the same
+shared memory pool. Its viewport crops the correct part of the image.
+Map pointer events from the configured surface size back into that crop.
 
-Validate a single display first. Model multiple outputs independently for mixed
-scaling. When the portal provides insufficient layout metadata, fit the entire
-screenshot into one window and use its actual displayed bounds for input
-mapping.
+If the output layout is missing, overlapping or incompatible with the image,
+or viewport cropping is unavailable, fit the complete image into one surface.
+Account for letterboxing when mapping input. The compositor controls actual
+fullscreen placement. Verify placement and focus on real desktops.
 
 ## Recognition and selection
 
@@ -180,8 +181,9 @@ Capture the window layout before mapping the overlay. X11 supplies mapped
 root children in stacking order. On Wayland, probe Sway IPC, Hyprland IPC,
 the Plasma window management protocol and the Pixyank GNOME Shell extension
 in sequence. Stop at the first nonempty layout that maps to the screenshot.
-The screenshot portal alone supplies no window coordinates. Hyprland and
-Plasma currently require a single output for geometry detection.
+The screenshot portal alone supplies no window coordinates. Hyprland uses
+the visible workspaces and logical sizes of all monitors. Plasma uses the
+combined logical desktop reported by xdg-output.
 
 Where window geometry is available, require the combined bounds to fit inside
 one visible window, including the space between words. Check the frontmost window

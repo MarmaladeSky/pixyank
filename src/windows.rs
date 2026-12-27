@@ -12,6 +12,15 @@ pub struct Rect {
 impl Rect {
     const PADDING: u32 = 5;
 
+    pub fn full((width, height): (u32, u32)) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
     pub fn contains(self, (x, y): (f64, f64)) -> bool {
         (self.x as f64..self.right() as f64).contains(&x)
             && (self.y as f64..self.bottom() as f64).contains(&y)
@@ -105,8 +114,29 @@ pub enum Coverage {
     Unknown,
 }
 
+pub fn desktop(frames: &[Frame]) -> Option<Frame> {
+    let &(mut left, mut top, _, _) = frames.first()?;
+    let (mut right, mut bottom) = (left, top);
+    for &(x, y, w, h) in frames {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x.checked_add(w)?);
+        bottom = bottom.max(y.checked_add(h)?);
+    }
+    Some((
+        left,
+        top,
+        right.checked_sub(left)?,
+        bottom.checked_sub(top)?,
+    ))
+}
+
 #[derive(Clone, Default)]
 pub struct Windows {
+    pub outputs: Vec<Rect>,
     frames: Vec<Rect>,
     front_to_back: bool,
 }
@@ -146,8 +176,23 @@ impl Windows {
             .collect();
         (!frames.is_empty()).then_some(Self {
             frames,
-            front_to_back: false,
+            ..Self::default()
         })
+    }
+
+    // Project shared edges once in desktop coordinates. Mirrored, overlapping
+    // or incomplete layouts use the single fitted view.
+    pub fn monitors(frames: &[Frame], size: (u32, u32)) -> Option<Vec<Rect>> {
+        let outputs = Self::project(desktop(frames)?, frames.iter().copied(), size)?.frames;
+        if outputs.len() != frames.len()
+            || outputs
+                .iter()
+                .enumerate()
+                .any(|(i, r)| outputs[..i].iter().any(|other| r.intersects(*other)))
+        {
+            return None;
+        }
+        Some(outputs)
     }
 
     pub fn stacked(mut self) -> Self {
@@ -158,6 +203,9 @@ impl Windows {
     // Check the entire proposed rectangle, including gaps between words.
     // With no stacking order, every intersecting window is a possible occluder.
     pub fn coverage(&self, bounds: Rect) -> Coverage {
+        if !self.outputs.is_empty() && !self.outputs.iter().any(|r| r.encloses(bounds)) {
+            return Coverage::CrossesEdge;
+        }
         let mut covered = Coverage::Unknown;
         for frame in self.frames.iter().filter(|frame| frame.intersects(bounds)) {
             if !frame.encloses(bounds) {

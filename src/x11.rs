@@ -33,7 +33,8 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
     let (conn, screen) = x11rb::connect(None)?;
     let screen = &conn.setup().roots[screen];
     let (frame, gc) = capture(&conn, screen)?;
-    let windows = windows(&conn, screen)?;
+    let mut windows = windows(&conn, screen)?;
+    windows.outputs = monitors(&conn, screen).unwrap_or_default();
     let previous = conn.get_input_focus()?.reply()?;
     let overlay = conn.generate_id()?;
 
@@ -138,6 +139,29 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
     }
     // Closing the connection destroys the overlay and releases its pixmap.
     Ok(inspector.finish()?)
+}
+
+// X11 input and the root pixmap already share pixel coordinates.
+fn monitors(conn: &impl Connection, screen: &Screen) -> Option<Vec<crate::windows::Rect>> {
+    use x11rb::protocol::randr::ConnectionExt;
+    let reply = conn
+        .randr_get_monitors(screen.root, true)
+        .ok()?
+        .reply()
+        .ok()?;
+    let frames: Vec<_> = reply
+        .monitors
+        .into_iter()
+        .map(|m| (m.x.into(), m.y.into(), m.width.into(), m.height.into()))
+        .collect();
+    let size = (
+        screen.width_in_pixels.into(),
+        screen.height_in_pixels.into(),
+    );
+    if crate::windows::desktop(&frames)? != (0, 0, size.0 as i32, size.1 as i32) {
+        return None;
+    }
+    Windows::monitors(&frames, size)
 }
 
 // Query root children before mapping our own overlay. Reparenting window

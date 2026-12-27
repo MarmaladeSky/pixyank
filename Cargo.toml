@@ -14,5 +14,5 @@ url = "2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13.2", features = ["image"] }
+x11rb = { version = "0.13.2", features = ["image", "randr"] }
 zbus = "5"

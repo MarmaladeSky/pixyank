@@ -18,8 +18,7 @@ pub fn freeze() -> Result<()> {
                 .any(|g| g.interface == "zwlr_screencopy_manager_v1")
         });
     if let Some(image) = capture::screenshot(screencopy)? {
-        let layout = windows::detect((image.width(), image.height()));
-        overlay::show(&conn, globals, queue, image, layout)?;
+        overlay::show(&conn, globals, queue, image)?;
     }
     Ok(())
 }
