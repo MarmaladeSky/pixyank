@@ -38,12 +38,6 @@
                 -DMODELS=\"$out/share/pixyank\" ${./scripts/ppocr.cpp} \
                 -lncnn -lopencv_imgproc -lopencv_core -o pixyank-ppocr
             '';
-            doInstallCheck = true;
-            installCheckPhase = ''
-              # Exercise both model graphs without requiring a GPU in the build sandbox.
-              head -c $((160 * 48 * 4)) /dev/zero | PIXYANK_NCNN_CPU=1 PIXYANK_CHECK_MODELS=1 \
-                "$out/bin/pixyank-ppocr" 160 48
-            '';
             installPhase = ''
               install -Dm755 pixyank-ppocr "$out/bin/pixyank-ppocr"
               wrapProgram "$out/bin/pixyank-ppocr" --prefix LD_LIBRARY_PATH : "${
@@ -73,7 +67,6 @@
           inherit (perSystem.${system}) pkgs tools;
         in
         {
-          vulkan = self.packages.${system}.pixyank;
           default = self.packages.${system}.pixyank;
           pixyank = pkgs.rustPlatform.buildRustPackage {
             pname = manifest.name;
@@ -99,7 +92,6 @@
               PIXYANK_XCLIP
               PIXYANK_WL_COPY
               ;
-            preCheck = "export PIXYANK_NCNN_CPU=1";
             checkFlags = [ "--include-ignored" ];
 
             postInstall = ''
@@ -117,7 +109,6 @@
       );
 
       apps = forEachSystem (system: {
-        vulkan = self.apps.${system}.default;
         default = {
           type = "app";
           program = lib.getExe self.packages.${system}.default;

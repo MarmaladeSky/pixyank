@@ -2,8 +2,8 @@
 
 pixyank — Capture text from anywhere at your screen
 
-Through M5, pixyank supports capture, recognition and whole-block copying on
-X11 and Wayland. Later milestones add precise selection and copy confirmation.
+Through M7, pixyank supports capture, recognition, whole-block copying, mouse
+selection, copy confirmation and clipboard retries on X11 and Wayland.
 
 ## Goals
 
@@ -32,7 +32,7 @@ X11 and Wayland. Later milestones add precise selection and copy confirmation.
 5. Let the user navigate blocks, click a copy button or drag across text.
    Highlight the active block and the selected text distinctly.
 6. Once the clipboard accepts the text, show **Copied to clipboard** at the top
-   center of the overlay for 600–800 ms. Omit the copied text from the message
+   center of the overlay for 700 ms. Omit the copied text from the message
    to protect sensitive content.
 7. Dismiss the overlay and release image and OCR resources. Keep serving
    clipboard requests if needed.
@@ -53,7 +53,8 @@ X11 and Wayland. Later milestones add precise selection and copy confirmation.
 
 Tab starts at the first block and Shift+Tab starts at the last. Both wrap.
 Keyboard focus highlights the block and shows its text preview. Moving the
-pointer clears keyboard focus and restores hover previews. Hover alone never
+pointer clears keyboard focus and restores hover previews unless a failed
+copy is waiting for a retry. Hover alone never
 enables keyboard copying.
 
 In M1 the whole screenshot is the background. Releasing the left, middle or
@@ -68,14 +69,14 @@ unchanged. A possible extension is Ctrl+A to select all recognized text.
 
 | Area        | Proposed tools                                   | Responsibility                                                 |
 | ----------- | ------------------------------------------------ | -------------------------------------------------------------- |
-| Application | Rust, GTK4 via gtk-rs, GLib                      | Desktop activation, event loop, windows and input              |
+| Application | Rust, rustix                                     | Session lock, event polling and deadlines              |
 | X11         | x11rb                                            | M1 desktop capture, fullscreen overlay and input               |
 | Wayland     | wayland-client, grim, zbus                       | Direct screencopy or the XDG Screenshot portal                 |
 | Recognition | PP-OCRv5 Mobile, ncnn, Tesseract 5 fallback | Local OCR with text geometry                    |
 | Images      | image                                            | Decode portal images and convert pixel formats                 |
-| Drawing     | Cairo and Pango                                  | Outlines, highlights and Unicode text layout                   |
+| Drawing     | tiny-skia and skrifa                             | Outlines, highlights and text previews                   |
 | Clipboard   | `xclip` on X11, `wl-copy` on Wayland             | Serve copied UTF-8 text after dismissal                               |
-| Concurrency | std::thread and GLib                             | Run OCR off the UI thread and deliver results                  |
+| Concurrency | std::thread and UnixStream                             | Run OCR off the UI thread and deliver results                  |
 | Diagnostics | thiserror and tracing                            | Typed errors and timing measurements                           |
 
 Use the desktop's shortcut configuration. A global key listener and a
@@ -160,16 +161,18 @@ window-aware grouping code. An empty result is a successful scan.
 | `Selection`      | Anchor and current position in document order                 |
 | `Session`        | Current state, image, recognition result, focus and selection |
 
-PP-OCRv5 currently returns line boxes. Partial selection will require finer
-geometry from each engine. For the fallback, use Tesseract's
-[symbol-level bounding boxes](https://tesseract-ocr.github.io/tessapi/5.x/a00062_source.html)
-to support partial selection. For example, a user should be able to drag over
-just `827491` in “Your verification code is 827491”.
+Both engines emit TSV followed by symbol boxes from the same recognition pass.
+Tesseract provides `makebox` output. The PP-OCRv5 helper estimates horizontal
+edges halfway between adjacent CTC emissions. Missing boxes fall back to even
+spacing within the OCR token. Each symbol keeps its UTF-8 byte range as words
+and lines are joined.
 
-Map the pointer to the nearest valid text boundary and normalize reversed drags.
-Preserve meaningful spaces and line breaks in copied ranges. Use Unicode-safe
-boundaries because a recognized symbol may span multiple bytes or code points.
-Perform selection against the existing document without rerunning OCR.
+A primary press on text anchors the drag to one block. Choose the nearest row
+and use symbol midpoints to locate the caret. Highlight each selected line
+and preview the exact text. Reversing the drag gives the same range. On
+release, copy from the first selected symbol through the last, preserving
+interior spaces and line breaks. An empty range dismisses without copying.
+If copying fails, keep the range highlighted for a Ctrl+C retry.
 
 ### Window boundaries
 
@@ -180,8 +183,8 @@ in sequence. Stop at the first nonempty layout that maps to the screenshot.
 The screenshot portal alone supplies no window coordinates. Hyprland and
 Plasma currently require a single output for geometry detection.
 
-Group OCR words only when their combined bounds fit inside a single visible
-window, including the space between the words. Check the frontmost window
+Where window geometry is available, require the combined bounds to fit inside
+one visible window, including the space between words. Check the frontmost window
 first when stacking order is available. Otherwise treat every intersecting
 edge as a possible boundary. This can split a block behind a floating window.
 Merge overlapping or nearby fragments before drawing outlines. Allow roughly
@@ -194,9 +197,13 @@ and start a new block when the next headline returns to the left margin.
 Include detached list numbers with the corresponding title. Limit vertical
 padding to leave space between items and stay within the same visible window.
 
-Keep detections outside known windows separate. Without a usable layout, show
-individual PP-OCRv5 lines or Tesseract words. Omit a single OCR token that
-straddles a known boundary because TSV cannot divide its text reliably.
+Where geometry is missing, reconstruct Tesseract lines from consecutive words
+separated by at most one line height. Group nearby lines when they share a
+left margin or center and overlap horizontally by at least half the shorter
+width. Compare individual lines so a detached list number does not shift the
+margin. This fallback cannot guarantee separation between unknown windows.
+Reject any merge that crosses a known edge and omit individual OCR tokens
+that straddle one.
 
 ## Program structure
 
@@ -258,17 +265,19 @@ Idle → Capturing → Recognizing → Interactive ⇄ Selecting
                                   ClipboardOwner or Exit
 ```
 
-- Run GTK and input handling on the main thread. Use one OCR worker initially.
-  Deliver results through the GLib event loop.
-- Associate work with a session ID. On cancellation, close the UI promptly,
-  request cancellation where supported and discard stale results.
-- Route repeated launches through
-  [application activation](https://docs.gtk.org/gio/method.Application.activate.html).
-  Focus an existing interactive session or start a new capture if only the
-  clipboard owner remains.
-- If recognition finds no text, show a brief message and dismiss. Report capture
-  or OCR initialization errors clearly. If copying fails, keep the selection
-  available for retry and suppress the success message.
+- Acquire a per-user file lock before capture. Use `XDG_RUNTIME_DIR` when
+  available and fall back to the temporary directory. A repeated launch exits
+  successfully without capturing or interrupting the current session. The OS
+  releases the lock when the session ends, even if a clipboard helper lives on.
+- The X11 and Wayland loops poll for display events, OCR completion and notice
+  deadlines. Cancellation drops the OCR job. Empty results and recognition
+  errors show brief notices.
+- On clipboard success, clear the controls and render only the frozen image
+  and confirmation. Start the 700 ms timer after flushing that frame. Further
+  copy inputs cannot republish the text or restart the timer.
+- On clipboard failure, retain the exact range or focused block even after
+  pointer movement. Show Ctrl+C to retry and Esc to cancel. Starting a new
+  selection or moving focus with Tab clears the error.
 
 ### Clipboard ownership
 
@@ -276,7 +285,7 @@ On X11 and Wayland a process may need to keep serving clipboard contents after
 the window closes. Exiting immediately can make a later paste fail. See
 [Linux clipboard ownership](https://docs.rs/arboard/latest/arboard/trait.SetExtLinux.html).
 
-M4 sends the selected block as UTF-8 through a pipe to `xclip -selection clipboard`
+Pixyank sends the selected text as UTF-8 through a pipe to `xclip -selection clipboard`
 on X11 or `wl-copy --type text/plain;charset=utf-8` on Wayland. The helper
 serves subsequent paste requests in the background until another owner takes
 over. Pixyank can release its screenshot and exit after the helper starts

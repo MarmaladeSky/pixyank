@@ -79,19 +79,15 @@ pub fn show(
         let original = inspector.dimensions();
         // Preserve keyboard and pointer event order within a dispatch batch.
         for input in state.input.drain(..) {
-            let done = match input {
-                Input::Motion => {
-                    inspector.pointer_moved();
-                    continue;
-                }
+            match input {
+                Input::Motion => inspector.pointer_moved(),
                 Input::Shortcut(key) => inspector.shortcut(key, copy_wayland),
                 Input::Primary(down, pointer) => {
                     let (point, _) = map_pointer(pointer, original, drawn.unwrap_or(original));
-                    inspector.primary(down, point, copy_wayland)
+                    if inspector.primary(down, point, copy_wayland) {
+                        return Ok(inspector.finish()?);
+                    }
                 }
-            };
-            if done {
-                return Ok(inspector.finish()?);
             }
         }
         if state.configured {
@@ -432,15 +428,15 @@ mod tests {
     fn compact_controls_keep_their_hit_targets_on_scaled_outputs() {
         use crate::{ocr::Block, render, windows::Rect};
 
-        let block = Block {
-            bounds: Rect {
+        let block = Block::new(
+            Rect {
                 x: 100,
                 y: 100,
                 width: 200,
                 height: 60,
             },
-            text: "Example".into(),
-        };
+            "Example",
+        );
         let image = (3840, 2160);
         for (surface, side) in [(image, 22), ((2560, 1440), 27), ((1920, 1080), 31)] {
             let (_, scale) = map_pointer(None, image, surface);

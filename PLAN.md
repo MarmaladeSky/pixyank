@@ -1,6 +1,6 @@
 # pixyank implementation plan
 
-M1–M5 have implementations for desktop testing. M6 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
+M1–M7 have implementations for desktop testing. M8 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
 
 ## Manual test setup
 
@@ -60,20 +60,22 @@ After each dismissal, verify that the live clock advances, the previous applicat
 
 **Setup** — The Nix package embeds both engine paths. Run `nix run .` to use Vulkan detection and parallel CPU recognition. If the helper fails or Vulkan is unavailable, pixyank retries the same screenshot with Tesseract.
 
-- Run `nix run . -- --benchmark screenshot.png` to compare text and timings for both engines. Benchmark mode reports helper failures directly.
 - Set `PIXYANK_NCNN_CPU=1` for CPU-only PP-OCRv5 or `PIXYANK_NCNN=""` for Tesseract alone.
 - For standalone Cargo builds, set `PIXYANK_NCNN` to the helper path and provide `tesseract` with English data on PATH or via `PIXYANK_TESSERACT`. Launch settings override build-time paths.
 - Run `cargo test --locked -- --include-ignored` in the same build environment to include local OCR tests.
 
-Run `nix develop -c cargo test --locked hacker_news -- --ignored` to check
-`tests/fixtures/hacker_news_in_browser.png` with both OCR engines on the CPU.
+Run `nix develop -c cargo test --locked --release hacker_news -- --ignored --nocapture --test-threads=1` to check
+`tests/fixtures/hacker_news_in_browser.png` with both OCR engines on the CPU and report elapsed recognition times.
 The tests expect 21 non-overlapping story blocks in reading order, each
-containing a headline and its metadata. Browser controls and site navigation
+containing a headline and its metadata, both with and without window geometry.
+Browser controls and site navigation
 are excluded. The flake also runs these tests during the package build.
 
 **Window geometry** is detected automatically. X11 uses the window tree.
 Wayland checks Sway, Hyprland, Plasma and the optional GNOME Shell extension
-in sequence. If none supplies usable geometry, expect separate boxes for each detected line with PP-OCRv5 or each word with Tesseract.
+in sequence. If none supplies usable geometry, check that nearby aligned lines
+share one outline and copy button. Check that side-by-side columns remain
+separate and that a large vertical gap starts a new paragraph.
 
 On GNOME Wayland, the included extension shares visible window rectangles
 with session bus clients. It does not expose titles or screenshots. To install
@@ -109,7 +111,7 @@ with a floating window obscuring the middle of a line.
 
 ## M6 — Copy a precise mouse selection
 
-**Launch** with the shortcut. Drag across only `827491` and release.
+**Launch** with the shortcut. Drag across only `827491` and release. Repeat the multiline check with and without window geometry.
 
 **Check** that the highlight follows the pointer and release copies exactly the six digits without spaces or another click. Repeat right to left, then drag from the digits through the end of the second line. Verify the line break survives. On a fresh capture, click empty space. The overlay should close and the clipboard should stay unchanged. Repeat with a partial word and supported non-ASCII text.
 
@@ -119,7 +121,10 @@ with a floating window obscuring the middle of a line.
 
 **Check** that each successful copy shows one top-center “Copied to clipboard” message for 600–800 ms before dismissal. The message should omit the copied text. Cancellation and failed copies should never show success. Launch again during recognition and while selecting. Only one session should be visible.
 
-**Failure check** using a development build with a documented way to simulate a clipboard write failure. Verify that the selection remains visible, the error is actionable and retry succeeds after restoring clipboard access.
+**Failure checks** — Run `cargo test --locked inspect::tests` to exercise failed
+copies and retries for the button, keyboard and drag paths. The tests supply
+a failing clipboard writer and verify that retrying copies the original text.
+Run `cargo test --locked session::tests` to check clipboard helper exit handling.
 
 ## M8 — Validate scaling, multiple displays and responsiveness
 

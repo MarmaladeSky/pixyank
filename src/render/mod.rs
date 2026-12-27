@@ -78,6 +78,7 @@ pub fn draw(
     blocks: &[Block],
     buttons: &[Bounds],
     hover: Option<usize>,
+    selection: Option<std::ops::Range<usize>>,
     message: Option<&str>,
     scale: f32,
 ) -> RgbaImage {
@@ -129,7 +130,21 @@ pub fn draw(
     for (i, &button) in buttons.iter().enumerate() {
         copy_icon(&mut canvas, button, hover == Some(i));
     }
-    if let Some(label) = message.or_else(|| hover.map(|i| blocks[i].text.as_str())) {
+    let preview_text = hover.and_then(|i| {
+        let block = &blocks[i];
+        let Some(range) = selection else {
+            return Some(block.text.as_str());
+        };
+        paint.set_color_rgba8(45, 144, 255, 110);
+        for b in block.highlights(range.clone()) {
+            let rect =
+                Rect::from_xywh(b.x as f32, b.y as f32, b.width as f32, b.height as f32).unwrap();
+            canvas.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+        let text = block.selected(range);
+        (!text.is_empty()).then_some(text)
+    });
+    if let Some(label) = message.or(preview_text) {
         preview(&mut canvas, label, anchor, scale);
         if let Some(i) = hover {
             copy_icon(&mut canvas, buttons[i], true);
@@ -192,14 +207,16 @@ mod tests {
 
     #[test]
     fn scaled_buttons_avoid_adjacent_blocks_and_stay_on_screen() {
-        let blocks = [180, 260].map(|x| Block {
-            bounds: Bounds {
-                x,
-                y: 100,
-                width: 60,
-                height: 20,
-            },
-            text: String::new(),
+        let blocks = [180, 260].map(|x| {
+            Block::new(
+                Bounds {
+                    x,
+                    y: 100,
+                    width: 60,
+                    height: 20,
+                },
+                "",
+            )
         });
         let buttons = buttons(&blocks, (320, 120), 2.);
         assert_eq!(buttons.len(), blocks.len());
@@ -257,14 +274,25 @@ mod tests {
             (1200, 600),
         )
         .unwrap();
+        if let Some(helper) = crate::ocr::helper() {
+            let mut job = Job::ncnn(&helper, image.clone(), windows.clone()).unwrap();
+            let blocks = job.finish().unwrap();
+            let code = &blocks[0];
+            assert_eq!(
+                code.selected(code.caret((560., 64.))..code.caret((680., 64.))),
+                "827491",
+                "{}",
+                code.text
+            );
+        }
         let blocks = Job::tesseract(image.clone(), windows)
             .unwrap()
             .finish()
             .unwrap();
         assert_eq!(blocks.len(), 2, "{blocks:?}");
         let buttons = buttons(&blocks, image.dimensions(), 1.);
-        let outlines = draw(&image, &blocks, &buttons, None, None, 1.);
-        let hovered = draw(&image, &blocks, &buttons, Some(1), None, 1.);
+        let outlines = draw(&image, &blocks, &buttons, None, None, None, 1.);
+        let hovered = draw(&image, &blocks, &buttons, Some(1), None, None, 1.);
         assert!(outlines != *image);
         assert!(hovered != outlines);
         assert_eq!(
@@ -272,5 +300,12 @@ mod tests {
             "Your verification code is 827491\nExpires in ten minutes."
         );
         assert_eq!(blocks[1].text, "Project meeting");
+        let code = &blocks[0];
+        let start = code.caret((560., 64.));
+        assert_eq!(code.selected(start..code.caret((680., 64.))), "827491");
+        assert_eq!(
+            code.selected(start..code.caret((501., 106.))),
+            "827491\nExpires in ten minutes."
+        );
     }
 }

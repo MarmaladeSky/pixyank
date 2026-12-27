@@ -15,6 +15,7 @@ use std::{
 enum State {
     Recognizing(Job, Option<Windows>),
     Ready(Vec<Block>),
+    Copied(Option<Instant>),
     Notice(&'static str, Instant, Option<io::Error>),
 }
 
@@ -25,11 +26,24 @@ pub enum Shortcut {
     Copy,
 }
 
+struct Selection {
+    block: usize,
+    anchor: usize,
+    end: usize,
+}
+
+impl Selection {
+    fn range(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.end)..self.anchor.max(self.end)
+    }
+}
+
 #[derive(Default)]
 struct Controls {
     buttons: Vec<Rect>,
     focus: Option<usize>,
     pressed: Option<usize>,
+    selection: Option<Selection>,
     failed: bool,
 }
 
@@ -69,7 +83,7 @@ impl Inspector {
         helper: Option<&std::ffi::OsStr>,
     ) -> State {
         if let Some(path) = helper {
-            match Job::ncnn(path, false, image.clone(), windows.clone()) {
+            match Job::ncnn(path, image.clone(), windows.clone()) {
                 Ok(job) => return State::Recognizing(job, Some(windows)),
                 Err(e) => eprintln!("pixyank: {e}, falling back to Tesseract"),
             }
@@ -89,56 +103,115 @@ impl Inspector {
     }
 
     pub fn pointer_moved(&mut self) {
-        self.controls.focus = None;
+        if !self.controls.failed {
+            self.controls.focus = None;
+        }
     }
 
-    pub fn shortcut(&mut self, key: Shortcut, copy: impl FnOnce(&str) -> io::Result<()>) -> bool {
+    pub fn shortcut(&mut self, key: Shortcut, copy: impl FnOnce(&str) -> io::Result<()>) {
         let State::Ready(blocks) = &self.state else {
-            return false;
+            return;
         };
         let count = blocks.len();
         let focus = self.controls.focus;
         self.controls.focus = Some(match key {
             Shortcut::Next => focus.map_or(0, |i| (i + 1) % count),
             Shortcut::Previous => (focus.unwrap_or(0) + count - 1) % count,
-            Shortcut::Copy => return focus.is_some_and(|i| self.copy_block(i, copy)),
+            Shortcut::Copy => {
+                let target = self.controls.selection.as_ref().map(|s| s.block).or(focus);
+                if let Some(i) = target {
+                    self.copy_text(i, copy);
+                }
+                return;
+            }
         });
-        self.dirty |= self.controls.failed;
+        self.dirty |= self.controls.failed || self.controls.selection.is_some();
+        self.controls.selection = None;
         self.controls.failed = false;
-        false
     }
 
-    // Dismiss on release. Only a complete primary click on one button copies.
+    fn extend_selection(&mut self, point: Option<(f64, f64)>) {
+        if let (State::Ready(blocks), Some(selection), Some(point)) =
+            (&self.state, &mut self.controls.selection, point)
+            && !self.controls.failed
+        {
+            let end = blocks[selection.block].caret(point);
+            self.dirty |= selection.end != end;
+            selection.end = end;
+        }
+    }
+
     pub fn primary(
         &mut self,
         down: bool,
         point: Option<(f64, f64)>,
         copy: impl FnOnce(&str) -> io::Result<()>,
     ) -> bool {
-        self.pointer_moved();
+        if matches!(self.state, State::Copied(_)) {
+            return false;
+        }
+        self.controls.focus = None;
         let hit = self.controls.hit(point);
         if down {
             self.controls.pressed = hit;
+            self.controls.failed = false;
+            self.controls.selection = None;
+            self.dirty = true;
+            if hit.is_none()
+                && let State::Ready(blocks) = &self.state
+                && let Some(point) = point
+                && let Some(block) = blocks.iter().position(|b| b.bounds.contains(point))
+            {
+                let anchor = blocks[block].caret(point);
+                self.controls.selection = Some(Selection {
+                    block,
+                    anchor,
+                    end: anchor,
+                });
+            }
+            return false;
+        }
+        // Release can arrive in the same batch as the press, before a redraw.
+        self.extend_selection(point);
+        if let Some(s) = &self.controls.selection
+            && !s.range().is_empty()
+        {
+            self.copy_text(s.block, copy);
             return false;
         }
         if let Some(i) = self.controls.pressed.take()
             && hit == Some(i)
         {
-            return self.copy_block(i, copy);
+            self.copy_text(i, copy);
+            return false;
         }
         true
     }
 
-    fn copy_block(&mut self, i: usize, copy: impl FnOnce(&str) -> io::Result<()>) -> bool {
-        if let State::Ready(blocks) = &self.state
-            && let Err(error) = copy(&blocks[i].text)
-        {
-            eprintln!("pixyank: {error}");
-            self.controls.failed = true;
-            self.dirty = true;
-            return false;
+    fn copy_text(&mut self, i: usize, copy: impl FnOnce(&str) -> io::Result<()>) {
+        let State::Ready(blocks) = &self.state else {
+            return;
+        };
+        let block = &blocks[i];
+        let text = match &self.controls.selection {
+            Some(s) => block.selected(s.range()),
+            None => &block.text,
+        };
+        if text.is_empty() {
+            return;
         }
-        true
+        self.dirty = true;
+        match copy(text) {
+            Ok(()) => {
+                self.controls = Controls::default();
+                self.state = State::Copied(None);
+            }
+            Err(error) => {
+                eprintln!("pixyank: {error}");
+                self.controls.focus = Some(i);
+                self.controls.failed = true;
+            }
+        }
     }
 
     pub fn redraw(
@@ -147,21 +220,26 @@ impl Inspector {
         scale: f32,
         resized: bool,
     ) -> Option<RgbaImage> {
+        self.extend_selection(pointer);
         let (blocks, message): (&[Block], _) = match &self.state {
             State::Recognizing(..) => (&[], Some("Recognizing text…")),
             State::Ready(blocks) => (
                 blocks,
-                self.controls.failed.then_some("Copy failed. Try again."),
+                self.controls
+                    .failed
+                    .then_some("Copy failed. Ctrl+C to retry, Esc to cancel."),
             ),
+            State::Copied(_) => (&[], Some("Copied to clipboard")),
             State::Notice(text, ..) => (&[], Some(*text)),
         };
         if resized || self.controls.buttons.len() != blocks.len() {
             self.controls.buttons = render::buttons(blocks, self.dimensions(), scale);
             self.controls.pressed = None;
         }
-        let active = self
-            .controls
-            .focus
+        let selection = self.controls.selection.as_ref();
+        let active = selection
+            .map(|s| s.block)
+            .or(self.controls.focus)
             .or_else(|| self.controls.hit(pointer))
             .or_else(|| {
                 pointer.and_then(|point| blocks.iter().position(|b| b.bounds.contains(point)))
@@ -176,13 +254,14 @@ impl Inspector {
             blocks,
             &self.controls.buttons,
             active,
+            selection.map(Selection::range),
             message,
             scale,
         ))
     }
 
     pub fn expired(&self) -> bool {
-        matches!(&self.state, State::Notice(_, until, _) if Instant::now() >= *until)
+        matches!(&self.state, State::Notice(_, until, _) | State::Copied(Some(until)) if Instant::now() >= *until)
     }
 
     pub fn finish(self) -> io::Result<()> {
@@ -196,16 +275,21 @@ impl Inspector {
     // Return true only when the display socket has data to read.
     pub fn wait(&mut self, display: &impl AsFd) -> io::Result<bool> {
         let mut fds = vec![PollFd::new(display, PollFlags::IN)];
-        let timeout = match &self.state {
+        let deadline = match &mut self.state {
             State::Recognizing(job, _) => {
                 fds.push(PollFd::new(&job.ready, PollFlags::IN));
                 None
             }
-            State::Notice(_, until, _) => {
-                Some(Timespec::try_from(until.saturating_duration_since(Instant::now())).unwrap())
+            // Both backends flush the confirmation frame before waiting.
+            State::Copied(until) => {
+                Some(*until.get_or_insert_with(|| Instant::now() + Duration::from_millis(700)))
             }
+            State::Notice(_, until, _) => Some(*until),
             State::Ready(_) => None,
         };
+        let timeout = deadline.map(|until| {
+            Timespec::try_from(until.saturating_duration_since(Instant::now())).unwrap()
+        });
         poll(&mut fds, timeout.as_ref())?;
         let readable = !fds[0].revents().is_empty();
         if fds.get(1).is_some_and(|fd| !fd.revents().is_empty())
@@ -237,14 +321,16 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     fn ready() -> Inspector {
-        let block = |x, text: &str| Block {
-            bounds: Rect {
-                x,
-                y: 40,
-                width: 80,
-                height: 30,
-            },
-            text: text.into(),
+        let block = |x, text: &str| {
+            Block::new(
+                Rect {
+                    x,
+                    y: 40,
+                    width: 80,
+                    height: 30,
+                },
+                text,
+            )
         };
         Inspector {
             image: Arc::new(RgbaImage::new(400, 180)),
@@ -252,6 +338,128 @@ mod tests {
             controls: Controls::default(),
             dirty: true,
             active: None,
+        }
+    }
+
+    fn selectable() -> Inspector {
+        let rows = "level\tpage_num\tblock_num\n\
+            5\t1\t1\t1\t1\t1\t30\t40\t110\t20\t95\tCode 827491\n\
+            5\t1\t1\t1\t2\t1\t30\t62\t100\t20\t95\tCafé today\n\
+            5\t1\t2\t1\t1\t1\t240\t40\t50\t20\t95\tOther";
+        let frame = (0, 0, 400, 180);
+        let windows = Windows::project(frame, [frame], (400, 180)).unwrap();
+        let blocks = crate::ocr::parse(rows, (400, 180), &windows, 1).unwrap();
+        assert_eq!(blocks.len(), 2);
+        let mut inspector = ready();
+        inspector.state = State::Ready(blocks);
+        inspector.redraw(None, 1., false);
+        inspector
+    }
+
+    fn assert_confirmation(inspector: &mut Inspector) {
+        assert!(matches!(inspector.state, State::Copied(None)));
+        let frame = inspector.redraw(Some((45., 51.)), 1., false).unwrap();
+        let expected = render::draw(
+            &inspector.image,
+            &[],
+            &[],
+            None,
+            None,
+            Some("Copied to clipboard"),
+            1.,
+        );
+        assert!(frame == expected);
+        inspector.shortcut(Shortcut::Copy, |_| unreachable!());
+        assert!(!inspector.primary(false, None, |_| unreachable!()));
+        assert!(inspector.redraw(None, 1., false).is_none());
+    }
+
+    #[test]
+    fn confirmation_expires_without_input_or_a_second_copy() {
+        let mut inspector = ready();
+        inspector.shortcut(Shortcut::Next, |_| unreachable!());
+        inspector.shortcut(Shortcut::Copy, |_| Ok(()));
+        assert_confirmation(&mut inspector);
+        let (display, _peer) = UnixStream::pair().unwrap();
+        let start = Instant::now();
+        assert!(!inspector.wait(&display).unwrap());
+        assert!(inspector.expired());
+        let State::Copied(Some(deadline)) = inspector.state else {
+            unreachable!()
+        };
+        assert!((600..=800).contains(&(deadline - start).as_millis()));
+        inspector.finish().unwrap();
+    }
+
+    #[test]
+    fn failed_button_can_be_retried_from_the_keyboard() {
+        let mut inspector = ready();
+        inspector.redraw(None, 1., false);
+        let button = Some((312., 51.));
+        assert!(!inspector.primary(true, button, |_| unreachable!()));
+        assert!(!inspector.primary(false, button, |_| Err(io::Error::other("offline"))));
+        inspector.pointer_moved();
+        inspector.redraw(None, 1., false);
+        assert_eq!(inspector.active, Some(1));
+        inspector.shortcut(Shortcut::Copy, |text| {
+            assert_eq!(text, "other");
+            Ok(())
+        });
+        assert_confirmation(&mut inspector);
+    }
+
+    #[test]
+    fn release_copies_only_the_dragged_text_in_either_direction() {
+        for (start, end, expected) in [
+            ((80., 50.), (140., 50.), "827491"),
+            ((140., 50.), (80., 50.), "827491"),
+            ((90., 50.), (120., 50.), "274"),
+            ((70., 72.), (80., 50.), "827491\nCafé"),
+            ((60., 72.), (130., 72.), "é today"),
+            ((80., 50.), (270., 50.), "827491"),
+        ] {
+            let mut inspector = selectable();
+            assert!(!inspector.primary(true, Some(start), |_| unreachable!()));
+            let mut copied = String::new();
+            assert!(!inspector.primary(false, Some(end), |text| {
+                copied.push_str(text);
+                Ok(())
+            }));
+            assert_eq!(copied, expected);
+            assert_confirmation(&mut inspector);
+        }
+    }
+
+    #[test]
+    fn drag_highlights_each_line_and_preserves_failed_copy_for_retry() {
+        let mut inspector = selectable();
+        let start = Some((80., 50.));
+        let end = Some((70., 72.));
+        assert!(!inspector.primary(true, start, |_| unreachable!()));
+        let before = inspector.redraw(start, 1., false).unwrap();
+        let during = inspector.redraw(end, 1., false).unwrap();
+        for point in [(90, 50), (50, 72)] {
+            assert_ne!(before[point], during[point]);
+        }
+        for point in [(50, 50), (90, 72)] {
+            assert_eq!(before[point], during[point]);
+        }
+        assert!(inspector.redraw(end, 1., false).is_none());
+        assert!(!inspector.primary(false, end, |_| Err(io::Error::other("offline"))));
+        inspector.redraw(start, 1., false);
+        inspector.shortcut(Shortcut::Copy, |text| {
+            assert_eq!(text, "827491\nCafé");
+            Ok(())
+        });
+        assert_confirmation(&mut inspector);
+    }
+
+    #[test]
+    fn empty_drag_and_background_press_leave_clipboard_untouched() {
+        for x in [80., 180.] {
+            let mut inspector = selectable();
+            assert!(!inspector.primary(true, Some((x, 50.)), |_| unreachable!()));
+            assert!(inspector.primary(false, Some((81., 50.)), |_| unreachable!()));
         }
     }
 
@@ -263,7 +471,7 @@ mod tests {
         inspector.redraw(pointer, 1., false);
         assert_eq!(inspector.active, Some(1));
         let never = |_: &str| -> io::Result<()> { panic!("unexpected copy") };
-        assert!(!inspector.shortcut(Copy, never));
+        inspector.shortcut(Copy, never);
         for (key, expected) in [
             (Next, 0),
             (Next, 1),
@@ -271,25 +479,28 @@ mod tests {
             (Previous, 1),
             (Previous, 0),
         ] {
-            assert!(!inspector.shortcut(key, never));
+            inspector.shortcut(key, never);
             assert!(inspector.redraw(pointer, 1., false).is_some());
             assert_eq!(inspector.active, Some(expected));
         }
         inspector.pointer_moved();
         inspector.redraw(Some((241., 50.)), 1., false);
         assert_eq!(inspector.active, Some(1));
-        assert!(!inspector.shortcut(Copy, never));
+        inspector.shortcut(Copy, never);
     }
 
     #[test]
     fn keyboard_copy_keeps_focus_for_retry() {
         let mut inspector = ready();
-        assert!(!inspector.shortcut(Shortcut::Previous, |_| unreachable!()));
-        assert!(!inspector.shortcut(Shortcut::Copy, |_| Err(io::Error::other("offline"))));
-        assert!(inspector.shortcut(Shortcut::Copy, |text| {
+        inspector.shortcut(Shortcut::Previous, |_| unreachable!());
+        inspector.shortcut(Shortcut::Copy, |_| Err(io::Error::other("offline")));
+        assert!(matches!(inspector.state, State::Ready(_)));
+        inspector.pointer_moved();
+        inspector.shortcut(Shortcut::Copy, |text| {
             assert_eq!(text, "other");
             Ok(())
-        }));
+        });
+        assert_confirmation(&mut inspector);
     }
 
     #[test]
@@ -310,11 +521,12 @@ mod tests {
         assert!(inspector.redraw(first, 1., false).is_some());
         assert!(!inspector.primary(true, first, never));
         let mut copied = String::new();
-        assert!(inspector.primary(false, first, |s| {
+        assert!(!inspector.primary(false, first, |s| {
             copied.push_str(s);
             Ok(())
         }));
         assert_eq!(copied, "one\n  two");
+        assert_confirmation(&mut inspector);
     }
 
     #[test]
@@ -348,8 +560,7 @@ mod tests {
             RgbaImage::from_pixel(320, 240, Rgba([255; 4])),
             Default::default(),
         );
-        // The flake runs the packaged helper on CPU in its headless check.
-        if crate::ocr::helper().is_some() && std::env::var_os("PIXYANK_NCNN_CPU").is_some() {
+        if crate::ocr::helper().is_some() {
             assert!(matches!(inspector.state, State::Recognizing(_, Some(_))));
             assert!(!inspector.wait(&display).unwrap());
             assert!(matches!(

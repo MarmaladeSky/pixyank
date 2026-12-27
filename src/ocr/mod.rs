@@ -1,5 +1,7 @@
 mod document;
 pub use document::Block;
+#[cfg(test)]
+pub use document::parse;
 
 use crate::windows::Windows;
 use image::RgbaImage;
@@ -11,7 +13,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Engine {
     Tesseract,
     Ncnn,
@@ -33,7 +35,6 @@ pub fn helper() -> Option<std::ffi::OsString> {
 impl Job {
     pub fn ncnn(
         executable: &std::ffi::OsStr,
-        diagnostics: bool,
         image: Arc<RgbaImage>,
         windows: Windows,
     ) -> io::Result<Self> {
@@ -43,9 +44,8 @@ impl Job {
             .arg(image.height().to_string());
         #[cfg(test)]
         command.env("PIXYANK_NCNN_CPU", "1");
-        if !diagnostics {
-            command.stderr(Stdio::null());
-        }
+        #[cfg(not(test))]
+        command.stderr(Stdio::null());
         Self::spawn(command, image, windows, Engine::Ncnn)
     }
 
@@ -63,7 +63,7 @@ impl Job {
             .stderr(Stdio::null())
             .env("OMP_THREAD_LIMIT", "1")
             .args([
-                "stdin", "stdout", "-l", "eng", "--dpi", dpi, "--psm", "11", "tsv",
+                "stdin", "stdout", "-l", "eng", "--dpi", dpi, "--psm", "11", "tsv", "makebox",
             ]);
         Self::spawn(command, image, windows, Engine::Tesseract)
     }
@@ -131,38 +131,6 @@ impl Job {
         }
         result
     }
-}
-
-// Time each cold job against the same pixels. Never count fallback as a GPU run.
-pub fn benchmark(path: &std::ffi::OsStr) -> io::Result<()> {
-    let image = Arc::new(image::open(path).map_err(io::Error::other)?.into_rgba8());
-    let size = image.dimensions();
-    let frame = (0, 0, size.0 as i32, size.1 as i32);
-    let windows = Windows::project(frame, [frame], size)
-        .ok_or_else(|| io::Error::other("Invalid benchmark dimensions"))?;
-    let run = |name: &str, launch: &dyn Fn() -> io::Result<Job>| -> io::Result<()> {
-        let start = std::time::Instant::now();
-        let mut job = launch()?;
-        let blocks = job.finish()?;
-        println!(
-            "{name}  {} ms  {} blocks",
-            start.elapsed().as_millis(),
-            blocks.len()
-        );
-        for block in blocks {
-            println!("{}", block.text);
-        }
-        Ok(())
-    };
-    run("Tesseract", &|| {
-        Job::tesseract(image.clone(), windows.clone())
-    })?;
-    if let Some(path) = helper() {
-        run("PP-OCRv5", &|| {
-            Job::ncnn(&path, true, image.clone(), windows.clone())
-        })?;
-    }
-    Ok(())
 }
 
 // Double the input for small desktop fonts. Cap the extra work on large displays.
@@ -247,11 +215,16 @@ mod tests {
         );
         let frame = (0, 0, 3840, 2160);
         let windows = Windows::project(frame, [frame], image.dimensions()).unwrap();
+        check_stories(engine, image.clone(), windows)?;
+        check_stories(engine, image, Windows::default())
+    }
+
+    fn check_stories(engine: Engine, image: Arc<RgbaImage>, windows: Windows) -> io::Result<()> {
+        let start = std::time::Instant::now();
         let mut job = match engine {
             Engine::Tesseract => Job::tesseract(image, windows)?,
             Engine::Ncnn => Job::ncnn(
                 &helper().expect("Set PIXYANK_NCNN or run inside nix develop"),
-                true,
                 image,
                 windows,
             )?,
@@ -259,8 +232,19 @@ mod tests {
 
         // Ignore browser controls and the site navigation above the stories.
         let mut stories = job.finish()?;
+        eprintln!("{engine:?} OCR took {:?}", start.elapsed());
         stories.retain(|block| block.bounds.y >= 250);
-        assert_eq!(stories.len(), 21, "{stories:#?}");
+        assert_eq!(
+            stories.len(),
+            21,
+            "{:?}",
+            stories.iter().map(|s| &s.text).collect::<Vec<_>>()
+        );
+        // Same screenshot coordinates for both engines, including a partial word.
+        let first = &stories[0];
+        let select = |x| first.selected(first.caret((x, 285.))..first.caret((665., 285.)));
+        assert_eq!(select(558.), "arrives");
+        assert_eq!(select(610.), "ves");
         for (i, story) in stories.iter().enumerate() {
             let y = 285. + 91. * i as f64;
             let [title, metadata] = story.text.lines().collect::<Vec<_>>()[..] else {

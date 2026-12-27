@@ -1,10 +1,133 @@
 use crate::windows::{Coverage, Rect, Windows};
-use std::io::{Error, ErrorKind, Result};
+use std::{
+    io::{Error, ErrorKind, Result},
+    ops::Range,
+};
 
 #[derive(Debug)]
 pub struct Block {
     pub bounds: Rect,
     pub text: String,
+    symbols: Vec<Symbol>,
+}
+
+#[derive(Debug)]
+struct Symbol {
+    bounds: Rect,
+    bytes: Range<usize>,
+}
+
+impl Block {
+    pub fn new(bounds: Rect, text: &str) -> Self {
+        Self {
+            bounds,
+            text: text.into(),
+            symbols: Vec::new(),
+        }
+    }
+
+    fn append(&mut self, other: &Self, separator: char) {
+        if !self.text.is_empty() {
+            self.text.push(separator);
+        }
+        let offset = self.text.len();
+        self.symbols.extend(other.symbols.iter().map(|s| Symbol {
+            bounds: s.bounds,
+            bytes: s.bytes.start + offset..s.bytes.end + offset,
+        }));
+        self.text.push_str(&other.text);
+    }
+
+    // Return a boundary between symbols, independent of UTF-8 byte lengths.
+    pub fn caret(&self, (x, y): (f64, f64)) -> usize {
+        let Some((i, symbol)) = self.symbols.iter().enumerate().min_by_key(|(_, s)| {
+            let b = s.bounds;
+            let dx = x - (b.x as f64 + b.width as f64 / 2.);
+            let dy = y - (b.y as f64 + b.height as f64 / 2.);
+            (dy.abs() as u32, dx.abs() as u32)
+        }) else {
+            return 0;
+        };
+        let b = symbol.bounds;
+        i + usize::from(x >= b.x as f64 + b.width as f64 / 2.)
+    }
+
+    pub fn selected(&self, range: Range<usize>) -> &str {
+        let symbols = &self.symbols[range];
+        match (symbols.first(), symbols.last()) {
+            (Some(first), Some(last)) => &self.text[first.bytes.start..last.bytes.end],
+            _ => "",
+        }
+    }
+
+    pub fn highlights(&self, range: Range<usize>) -> impl Iterator<Item = Rect> + '_ {
+        self.symbols[range]
+            .chunk_by(|a, b| !self.text[a.bytes.end..b.bytes.start].contains('\n'))
+            .map(|row| row.iter().fold(row[0].bounds, |r, s| r.union(s.bounds)))
+    }
+}
+
+// Use the parent line for vertical hit testing. Individual letter heights
+// vary enough to make dragging across a row unreliable.
+fn symbol_box(row: &str, remaining: &str, bounds: Rect, scale: u32) -> Option<(Rect, usize)> {
+    let mut fields = row.split_whitespace();
+    let label = fields.next()?;
+    let x = (fields.next()?.parse::<u32>().ok()? / scale).max(bounds.x);
+    let right = fields
+        .nth(1)?
+        .parse::<u32>()
+        .ok()?
+        .div_ceil(scale)
+        .min(bounds.x + bounds.width);
+    if x >= right || !remaining.starts_with(label) {
+        return None;
+    }
+    Some((
+        Rect {
+            x,
+            width: right - x,
+            ..bounds
+        },
+        label.len(),
+    ))
+}
+
+fn token<'a>(
+    bounds: Rect,
+    text: &str,
+    boxes: &mut impl Iterator<Item = &'a str>,
+    scale: u32,
+) -> Block {
+    let mut block = Block::new(bounds, text);
+    let count = text.chars().count() as u64;
+    let edge = |i: usize| bounds.x + (bounds.width as u64 * i as u64 / count) as u32;
+    let mut end = 0;
+    for (i, (start, ch)) in text.char_indices().enumerate() {
+        if start < end || ch.is_whitespace() {
+            continue;
+        }
+        let (bounds, len) = boxes
+            .next()
+            .and_then(|row| symbol_box(row, &text[start..], bounds, scale))
+            .unwrap_or_else(|| {
+                // Older helpers only emit TSV. Estimate positions inside this token.
+                let x = edge(i);
+                (
+                    Rect {
+                        x,
+                        width: (edge(i + 1) - x).max(1),
+                        ..bounds
+                    },
+                    ch.len_utf8(),
+                )
+            });
+        end = start + len;
+        block.symbols.push(Symbol {
+            bounds,
+            bytes: start..end,
+        });
+    }
+    block
 }
 
 fn invalid() -> Error {
@@ -20,6 +143,10 @@ pub fn parse(
     scale: u32,
 ) -> Result<Vec<Block>> {
     let mut rows = tsv.lines();
+    // Both engines append makebox records after the TSV in recognition order.
+    let mut boxes = tsv
+        .lines()
+        .skip_while(|row| row.contains('\t') || row.is_empty());
     if !rows
         .next()
         .is_some_and(|header| header.starts_with("level\tpage_num\t"))
@@ -28,15 +155,20 @@ pub fn parse(
     }
     let mut blocks: Vec<Block> = Vec::new();
     let mut group = None;
-    let mut has_window = false;
     let mut first = 0;
     for row in rows.filter(|row| !row.is_empty()) {
+        if !row.contains('\t') {
+            if row.split_whitespace().count() != 6 {
+                return Err(invalid());
+            }
+            break;
+        }
         let fields: [&str; 12] = row
             .splitn(12, '\t')
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| invalid())?;
-        let [level, page, block, paragraph, line, _, x, y, w, h, _, text] = fields;
+        let [level, page, block, para, line, word, x, y, w, h, _, text] = fields;
         if level != "5" || text.trim().is_empty() {
             continue;
         }
@@ -62,39 +194,43 @@ pub fn parse(
             width: (bounds.x + bounds.width).div_ceil(scale) - bounds.x / scale,
             height: (bounds.y + bounds.height).div_ceil(scale) - bounds.y / scale,
         };
+        let token = token(bounds, text, &mut boxes, scale);
         let coverage = windows.coverage(bounds);
         if coverage == Coverage::CrossesEdge {
             // A single OCR token spanning windows cannot be safely split from TSV.
             continue;
         }
-        has_window |= coverage == Coverage::Inside;
-        let id = (page, block, paragraph, line);
+        let id = (page, block, para, line);
         if group != Some(id) {
             first = blocks.len();
             group = Some(id);
         }
 
-        // Words may alternate between windows in one Tesseract line.
-        if coverage == Coverage::Inside
-            && let Some(index) = (first..blocks.len())
-                .rev()
-                .find(|&i| windows.coverage(blocks[i].bounds.union(bounds)) == Coverage::Inside)
-        {
+        // Words may alternate between known windows. Without geometry,
+        // only extend the most recent line across a word-sized gap.
+        let previous = (first..blocks.len()).rev().find(|&i| {
+            let line = blocks[i].bounds;
+            match windows.coverage(line.union(bounds)) {
+                Coverage::Inside => true,
+                Coverage::Unknown => {
+                    word != "1"
+                        && i + 1 == blocks.len()
+                        && bounds.x >= line.x
+                        && bounds.x.saturating_sub(line.x + line.width)
+                            <= line.height.max(bounds.height)
+                }
+                Coverage::CrossesEdge => false,
+            }
+        });
+        if let Some(index) = previous {
             let current = &mut blocks[index];
             current.bounds = current.bounds.union(bounds);
-            current.text.push(' ');
-            current.text.push_str(text);
+            current.append(&token, ' ');
         } else {
-            blocks.push(Block {
-                bounds,
-                text: text.into(),
-            });
+            blocks.push(token);
         }
     }
     blocks.sort_by_key(|b| (b.bounds.y, b.bounds.x));
-    if !has_window {
-        return Ok(blocks);
-    }
     let mut blocks = join_lines(blocks, windows);
     let bounds: Vec<_> = blocks.iter().map(|b| b.bounds).collect();
     for block in &mut blocks {
@@ -145,6 +281,19 @@ fn starts_item(previous: &[Block], following: &[Block]) -> bool {
         && last.height < next.height
 }
 
+// When no window owns either line, require a shared column. A narrow
+// gutter between two panes should never be enough to merge them.
+fn same_column(a: Rect, b: Rect) -> bool {
+    let overlap = (a.x + a.width)
+        .min(b.x + b.width)
+        .saturating_sub(a.x.max(b.x));
+    let height = a.height.min(b.height);
+    a.near(b)
+        && overlap >= a.width.min(b.width).div_ceil(2)
+        && (a.x.abs_diff(b.x) <= 3 * height
+            || (a.x + a.width / 2).abs_diff(b.x + b.width / 2) <= height)
+}
+
 // Keep the original fragments until grouping is complete. A new fragment
 // can bridge existing groups or expand a rectangle over another one.
 fn join_lines(lines: Vec<Block>, windows: &Windows) -> Vec<Block> {
@@ -153,9 +302,17 @@ fn join_lines(lines: Vec<Block>, windows: &Windows) -> Vec<Block> {
         let mut bounds = line.bounds;
         let mut parts = vec![line];
         while let Some(i) = groups.iter().position(|(other, earlier)| {
-            (bounds.near(*other) || list_marker(earlier, bounds))
-                && windows.coverage(bounds.union(*other)) == Coverage::Inside
-                && !starts_item(earlier, &parts)
+            let marker = list_marker(earlier, bounds);
+            if !(marker || bounds.near(*other)) || starts_item(earlier, &parts) {
+                return false;
+            }
+            match windows.coverage(bounds.union(*other)) {
+                Coverage::Inside => true,
+                Coverage::Unknown => {
+                    marker || earlier.iter().any(|line| same_column(line.bounds, bounds))
+                }
+                Coverage::CrossesEdge => false,
+            }
         }) {
             let (other, mut earlier) = groups.swap_remove(i);
             bounds = bounds.union(other);
@@ -167,16 +324,13 @@ fn join_lines(lines: Vec<Block>, windows: &Windows) -> Vec<Block> {
     groups.sort_by_key(|(b, _)| (b.y, b.x));
     groups
         .into_iter()
-        .map(|(bounds, parts)| Block {
-            bounds,
-            text: reading_order(parts),
-        })
+        .map(|(bounds, parts)| reading_order(bounds, parts))
         .collect()
 }
 
-fn reading_order(mut parts: Vec<Block>) -> String {
+fn reading_order(bounds: Rect, mut parts: Vec<Block>) -> Block {
     parts.sort_by_key(|p| (p.bounds.y, p.bounds.x));
-    let mut text = String::new();
+    let mut block = Block::new(bounds, "");
     let mut rest = parts.as_mut_slice();
     while let Some(first) = rest.first() {
         let top = first.bounds;
@@ -190,18 +344,18 @@ fn reading_order(mut parts: Vec<Block>) -> String {
             .count();
         let (row, remaining) = rest.split_at_mut(count);
         row.sort_by_key(|p| p.bounds.x);
-        if !text.is_empty() {
-            text.push('\n');
-        }
+        let line = row.iter().fold(top, |b, p| b.union(p.bounds));
+        let first = block.symbols.len();
         for (i, part) in row.iter().enumerate() {
-            if i > 0 {
-                text.push(' ');
-            }
-            text.push_str(&part.text);
+            block.append(part, if i == 0 { '\n' } else { ' ' });
+        }
+        for symbol in &mut block.symbols[first..] {
+            symbol.bounds.y = line.y;
+            symbol.bounds.height = line.height;
         }
         rest = remaining;
     }
-    text
+    block
 }
 
 #[cfg(test)]
@@ -217,6 +371,20 @@ mod tests {
         )
     }
     const HEADER: &str = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
+    #[test]
+    fn scaled_boxes_keep_multi_codepoint_symbols_intact() {
+        let rows = format!(
+            "{HEADER}5\t1\t1\t1\t1\t1\t20\t20\t80\t40\t95\tWe\u{301}i\nW 20 20 66 60 0\ne\u{301} 66 20 90 60 0\ni 90 20 100 60 0"
+        );
+        let block = super::parse(&rows, (100, 40), &Windows::default(), 2)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let range = block.caret((33., 20.))..block.caret((45., 20.));
+        assert_eq!(block.selected(range.clone()), "e\u{301}");
+        assert_eq!(block.highlights(range).next().unwrap().width, 12);
+    }
+
     #[test]
     fn retains_lines_and_word_bounds() {
         let rows = "5\t1\t1\t1\t1\t1\t5\t2\t4\t3\t95\tCode\n5\t1\t1\t1\t1\t2\t10\t2\t6\t3\t99\t827491\n5\t1\t1\t1\t2\t1\t4\t6\t3\t2\t95\tExpires\n5\t1\t2\t1\t1\t1\t30\t9\t3\t2\t90\tNext";
@@ -384,8 +552,30 @@ mod tests {
             unknown
                 .iter()
                 .map(|b| b.text.as_str())
-                .eq(["Left", "Right", "A", "B"])
+                .eq(["Left\nA", "Right\nB"])
         );
+    }
+
+    #[test]
+    fn missing_layout_groups_paragraphs_and_preserves_selection() {
+        let rows = format!(
+            "{HEADER}5\t1\t1\t1\t1\t1\t10\t10\t40\t12\t90\tCode\n\
+            5\t1\t1\t1\t1\t2\t55\t10\t60\t12\t90\t827491\n\
+            5\t1\t1\t1\t1\t3\t145\t10\t50\t12\t90\tOther\n\
+            5\t1\t2\t1\t1\t1\t10\t28\t70\t12\t90\tExpires\n\
+            5\t1\t3\t1\t1\t1\t15\t46\t50\t12\t90\ttoday\n\
+            5\t1\t4\t1\t1\t1\t10\t90\t40\t12\t90\tNext"
+        );
+        let blocks = super::parse(&rows, (220, 120), &Windows::default(), 1).unwrap();
+        assert_eq!(blocks.len(), 3);
+        let paragraph = &blocks[0];
+        assert_eq!(paragraph.text, "Code 827491\nExpires\ntoday");
+        assert_eq!(
+            paragraph.selected(paragraph.caret((55., 16.))..paragraph.caret((80., 34.))),
+            "827491\nExpires"
+        );
+        assert_eq!(blocks[1].text, "Other");
+        assert_eq!(blocks[2].text, "Next");
     }
 
     #[test]

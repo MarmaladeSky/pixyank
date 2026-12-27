@@ -1,11 +1,10 @@
-// Private helper. Read one native RGBA frame and emit one TSV row per text line.
+// Private helper. Read one native RGBA frame and emit TSV followed by Tesseract-style symbol boxes.
 #include <gpu.h>
 #include <net.h>
 #include <opencv2/imgproc.hpp>
 #include "ppocrv5_dict.h"
 #include <algorithm>
 #include <cmath>
-#include <chrono>
 #include <thread>
 #include <cstdlib>
 #include <iostream>
@@ -19,7 +18,6 @@ static int select_gpu() {
             const auto& info = ncnn::get_gpu_info(i);
             // Exclude CPU Vulkan implementations such as lavapipe.
             if (info.type() != 3 && ncnn::get_gpu_device(i)) {
-                std::cerr << "pixyank: Vulkan on " << info.device_name() << '\n';
                 return i;
             }
         }
@@ -77,7 +75,14 @@ static std::vector<cv::Rect> detect(const ncnn::Net& net, const cv::Mat& frame) 
     return lines;
 }
 
-static std::string recognize(const ncnn::Net& net, const cv::Mat& line) {
+struct Symbol {
+    const char* text;
+    int center;
+};
+
+using Line = std::vector<Symbol>;
+
+static Line recognize(const ncnn::Net& net, const cv::Mat& line) {
     int width = std::clamp(48 * line.cols / line.rows, 32, 2048);
     auto input = ncnn::Mat::from_pixels_resize(line.data, ncnn::Mat::PIXEL_RGBA2BGR,
                                               line.cols, line.rows, int(line.step), width, 48);
@@ -91,7 +96,7 @@ static std::string recognize(const ncnn::Net& net, const cv::Mat& line) {
         throw std::runtime_error("unexpected recognizer output");
 
     // CTC decoding. A blank separates repeated characters.
-    std::string text;
+    Line text;
     cv::Mat logits(out.h, out.w, CV_32F, out.data);
     int previous = 0;
     for (int i = 0; i < out.h; ++i) {
@@ -99,7 +104,8 @@ static std::string recognize(const ncnn::Net& net, const cv::Mat& line) {
         cv::minMaxLoc(logits.row(i), nullptr, nullptr, nullptr, &best);
         int id = best.x;
         if (id && id != previous)
-            text += size_t(id) <= std::size(character_dict) ? character_dict[id - 1] : " ";
+            text.push_back({size_t(id) <= std::size(character_dict) ? character_dict[id - 1] : " ",
+                            (2 * i + 1) * line.cols / (2 * out.h)});
         previous = id;
     }
     return text;
@@ -108,40 +114,21 @@ static std::string recognize(const ncnn::Net& net, const cv::Mat& line) {
 int main(int argc, char** argv) try {
     if (argc != 3) return 2;
     int w = std::stoi(argv[1]), h = std::stoi(argv[2]);
-    using Clock = std::chrono::steady_clock;
-    auto start = Clock::now();
     const int workers = std::clamp(int(std::thread::hardware_concurrency()), 1, 6);
     cv::setNumThreads(workers);
     int gpu = std::getenv("PIXYANK_NCNN_CPU") ? -1 : select_gpu();
-    if (gpu < 0) std::cerr << "pixyank: ncnn CPU\n";
-    auto initialized = Clock::now();
     cv::Mat frame(h, w, CV_8UC4);
     if (!std::cin.read(reinterpret_cast<char*>(frame.data), frame.total() * 4)) return 2;
-    auto received = Clock::now();
     ncnn::Net detector, recognizer;
     load(detector, gpu, "det", workers);
-    auto loaded = Clock::now();
     auto lines = detect(detector, frame);
-    auto detected = Clock::now();
     // Keep small independent crops on the CPU to avoid a Vulkan round trip per line.
-    if (std::getenv("PIXYANK_CHECK_MODELS")) lines = {cv::Rect({}, frame.size())};
-    std::vector<std::string> texts(lines.size());
+    std::vector<Line> texts(lines.size());
     if (!lines.empty()) load(recognizer, -1, "rec", 1);
-    auto ready = Clock::now();
     cv::parallel_for_(cv::Range(0, int(lines.size())), [&](cv::Range range) {
         for (int i = range.start; i < range.end; ++i)
             texts[i] = recognize(recognizer, frame(lines[i]));
     });
-    auto done = Clock::now();
-    auto ms = [](auto duration) {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-    };
-    std::cerr << "pixyank: init " << ms(initialized - start)
-              << " ms, input " << ms(received - initialized)
-              << " ms, models " << ms(loaded - received + (ready - detected))
-              << " ms, detection " << ms(detected - loaded)
-              << " ms, CPU recognition " << ms(done - ready)
-              << " ms (" << lines.size() << " lines), total " << ms(done - start) << " ms\n";
     std::cout << "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
     int id = 0;
     for (size_t i = 0; i < lines.size(); ++i) {
@@ -149,7 +136,24 @@ int main(int argc, char** argv) try {
         const auto& text = texts[i];
         if (text.empty()) continue;
         std::cout << "5\t1\t" << ++id << "\t1\t1\t1\t" << r.x << '\t' << r.y << '\t'
-                  << r.width << '\t' << r.height << "\t-1\t" << text << '\n';
+                  << r.width << '\t' << r.height << "\t-1\t";
+        for (auto symbol : text) std::cout << symbol.text;
+        std::cout << '\n';
+    }
+    // Approximate glyph edges halfway between adjacent CTC emissions.
+    // The makebox format measures y from the bottom of the image.
+    for (size_t i = 0; i < lines.size(); ++i) {
+        auto r = lines[i];
+        const auto& text = texts[i];
+        int left = r.x;
+        for (size_t j = 0; j < text.size(); ++j) {
+            int right = j + 1 == text.size() ? r.x + r.width
+                : r.x + (text[j].center + text[j + 1].center) / 2;
+            if (*text[j].text != ' ')
+                std::cout << text[j].text << ' ' << left << ' ' << h - r.br().y
+                          << ' ' << right << ' ' << h - r.y << " 0\n";
+            left = right;
+        }
     }
     return 0;
 } catch (const std::exception& e) {

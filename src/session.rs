@@ -1,16 +1,55 @@
-use std::{env, error::Error};
+use std::{
+    env,
+    error::Error,
+    fs::{File, TryLockError},
+    io,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+// Keep the file in place. Removing it could let two launches lock different
+// inodes. Closing the descriptor releases the lock, even after a crash.
+fn lock_in(dir: &Path) -> io::Result<Option<File>> {
+    let uid = rustix::process::getuid().as_raw();
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(dir.join(format!("pixyank-{uid}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn acquire() -> io::Result<Option<File>> {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && dir.is_absolute()
+        && let Ok(lock) = lock_in(&dir)
+    {
+        return Ok(lock);
+    }
+    lock_in(&env::temp_dir())
+}
 
 pub fn freeze() -> Result<(), Box<dyn Error>> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let present = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
 
-    match session.as_str() {
-        "wayland" => crate::wayland::freeze(),
-        "x11" => crate::x11::freeze(),
-        _ if present("WAYLAND_DISPLAY") => crate::wayland::freeze(),
-        _ if present("DISPLAY") => crate::x11::freeze(),
-        _ => Err("No Wayland or X11 display found.".into()),
-    }
+    let capture = match session.as_str() {
+        "wayland" => crate::wayland::freeze,
+        "x11" => crate::x11::freeze,
+        _ if present("WAYLAND_DISPLAY") => crate::wayland::freeze,
+        _ if present("DISPLAY") => crate::x11::freeze,
+        _ => return Err("No Wayland or X11 display found.".into()),
+    };
+    let Some(_lock) = acquire()? else {
+        return Ok(());
+    };
+    capture()
 }
 
 // Both tools take ownership in a background process until the next copy.

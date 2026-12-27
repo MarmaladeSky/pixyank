@@ -119,11 +119,11 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
                 let Some(&symbol) = mapping.keysyms.first() else {
                     continue;
                 };
-                if symbol == ESCAPE
-                    || shortcut(symbol, key.state)
-                        .is_some_and(|key| inspector.shortcut(key, copy_x11))
-                {
+                if symbol == ESCAPE {
                     break;
+                }
+                if let Some(key) = shortcut(symbol, key.state) {
+                    inspector.shortcut(key, copy_x11);
                 }
             }
             Event::FocusOut(event) if event.mode == NotifyMode::NORMAL => return Ok(()),
