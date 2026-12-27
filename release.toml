@@ -1,0 +1,8 @@
+publish = false
+consolidate-commits = false
+pre-release-commit-message = "Release v{{version}}"
+tag = true
+tag-name = "v{{version}}"
+tag-message = "Release {{tag_name}}"
+push = true
+push-remote = "origin"
