@@ -65,7 +65,7 @@ unchanged. A possible extension is Ctrl+A to select all recognized text.
 | ----------- | ------------------------------------------------ | -------------------------------------------------------------- |
 | Application | Rust, GTK4 via gtk-rs, GLib                      | Desktop activation, event loop, windows and input              |
 | X11         | x11rb                                            | M1 desktop capture, fullscreen overlay and input               |
-| Wayland     | ashpd                                            | Asynchronous screenshot request through the XDG Desktop Portal |
+| Wayland     | wayland-client, grim, zbus                       | Direct screencopy or the XDG Screenshot portal                 |
 | Recognition | PP-OCRv5 Mobile, ncnn, Tesseract 5 fallback | Local OCR with text geometry                    |
 | Images      | image                                            | Decode portal images and convert pixel formats                 |
 | Drawing     | Cairo and Pango                                  | Outlines, highlights and Unicode text layout                   |
@@ -97,19 +97,17 @@ fallback.
 
 ### Wayland
 
-Use [ashpd](https://docs.rs/ashpd/latest/ashpd/desktop/screenshot/index.html) to
-request a non-interactive screenshot over D-Bus. The
+Check the compositor registry for `zwlr_screencopy_manager_v1` before opening
+the overlay. If available, use `grim` to stream a PNG into anonymous memory.
+This path works independently of desktop names, D-Bus and portal routing.
+Skip the helper for inherited Wayland sockets because it needs its own connection.
+
+When direct capture is unavailable, fails or times out after five seconds,
+request a non-interactive screenshot through the
 [Screenshot portal](https://github.com/flatpak/xdg-desktop-portal/blob/main/data/org.freedesktop.portal.Screenshot.xml)
-returns a URI. Decode the image promptly, avoid making extra files and clean up
-only temporary files owned by pixyank.
-
-The desktop backend controls authorization and may show a dialog. A single
-shortcut cannot guarantee silent capture on every compositor. Treat cancellation
-as a normal exit. Explain missing portal support or permission failures without
-modifying the clipboard.
-
-Consider compositor-specific backends only if measurements show a need. Keep the
-portal available as the general Wayland path.
+using zbus. Decode the returned local URI. The portal may prompt for permission.
+Cancellation ends the session without trying another backend. Report capture
+failures without changing the clipboard or desktop configuration.
 
 ### Overlay and coordinates
 

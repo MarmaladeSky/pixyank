@@ -4,10 +4,10 @@ use image::{DynamicImage, GenericImageView, RgbaImage, imageops};
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::{fs::File, io::Write, os::fd::AsFd};
 use wayland_client::{
-    Connection, Dispatch, QueueHandle,
+    Connection, Dispatch, EventQueue, QueueHandle,
     WEnum::Value,
     delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
+    globals::{GlobalList, GlobalListContents},
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
         wl_shm_pool, wl_surface,
@@ -19,7 +19,7 @@ use wayland_protocols::{
 };
 
 #[derive(Default)]
-struct Overlay {
+pub(super) struct Overlay {
     size: (i32, i32),
     configured: bool,
     dismissed: bool,
@@ -29,10 +29,11 @@ struct Overlay {
 
 pub fn show(
     conn: &Connection,
+    globals: GlobalList,
+    mut queue: EventQueue<Overlay>,
     image: DynamicImage,
     windows: crate::windows::Windows,
 ) -> Result<()> {
-    let (globals, mut queue) = registry_queue_init::<Overlay>(conn)?;
     let qh = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ())?;
     let shell: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;

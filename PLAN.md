@@ -8,7 +8,7 @@ Run commands from the repository root. Use the shortcut while the test content i
 
 ### Nix
 
-The flake builds natively on AMD64 and ARM64 Linux. It includes PP-OCRv5 Mobile, ncnn, the Vulkan loader and Tesseract 5 with English data. The desktop session supplies X11 or Wayland. Wayland also needs a running session bus and an XDG Desktop Portal backend with screenshot support.
+The flake builds natively on AMD64 and ARM64 Linux. It includes PP-OCRv5 Mobile, ncnn, the Vulkan loader and Tesseract 5 with English data. The desktop session supplies X11 or Wayland. The flake includes `grim` for direct Wayland capture. The fallback requires a session bus and a Screenshot portal backend.
 
 - `nix run .` launches pixyank. Use `nix run . -- --help` to check the CLI.
 - `nix build` creates `result/bin/pixyank`. Bind its absolute path to the shortcut. Rebuild after changing the source.
@@ -52,7 +52,9 @@ After each dismissal, verify that the live clock advances, the previous applicat
 
 **Launch** with `cargo run` in a native Wayland session. Repeat M1 using the shortcut.
 
-**Check** that approving any portal prompt opens the correct frozen desktop and Esc dismisses it. If prompted again, cancel the request. No overlay should remain and the clipboard should be unchanged. Verify a subsequent launch works. Repeat the X11 check to catch backend selection regressions.
+**Direct capture** — On Niri or another compositor advertising wlr-screencopy, verify that `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent ./result/bin/pixyank` opens the overlay without a portal. Press Esc and check that the clipboard remains unchanged. Standalone Cargo builds need `grim` on PATH for this path.
+
+**Portal fallback** — On a compositor without wlr-screencopy, check that approving any portal prompt opens the correct frozen desktop and Esc dismisses it. If prompted again, cancel the request. No overlay should remain and the clipboard should be unchanged. Verify a subsequent launch works. Repeat the X11 check to catch backend selection regressions.
 
 ## M3 — Inspect recognized text on screen
 

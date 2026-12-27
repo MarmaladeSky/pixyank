@@ -57,6 +57,7 @@
         {
           inherit pkgs tesseract;
           tools = {
+            PIXYANK_GRIM = "${pkgs.grim}/bin/grim";
             PIXYANK_XCLIP = "${pkgs.xclip}/bin/xclip";
             PIXYANK_WL_COPY = "${pkgs.wl-clipboard}/bin/wl-copy";
             PIXYANK_NCNN = "${helper}/bin/pixyank-ppocr";
@@ -94,6 +95,7 @@
             inherit (tools)
               PIXYANK_NCNN
               PIXYANK_TESSERACT
+              PIXYANK_GRIM
               PIXYANK_XCLIP
               PIXYANK_WL_COPY
               ;
@@ -144,6 +146,7 @@
             inherit (tools)
               PIXYANK_NCNN
               PIXYANK_TESSERACT
+              PIXYANK_GRIM
               PIXYANK_XCLIP
               PIXYANK_WL_COPY
               ;
