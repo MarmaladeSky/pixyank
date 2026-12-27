@@ -4,70 +4,65 @@
   inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
 
   outputs =
-    { self, nixpkgs }:
+    { nixpkgs, ... }:
     let
       inherit (nixpkgs) lib;
       systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forEachSystem = lib.genAttrs systems;
       manifest = (lib.importTOML ./Cargo.toml).package;
-      perSystem = forEachSystem (
+      extension = (lib.importJSON ./gnome/metadata.json).uuid;
+
+      builds = lib.genAttrs systems (
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
           tesseract = pkgs.tesseract.override { enableLanguages = [ "eng" ]; };
-          models = builtins.fetchGit {
-            url = "https://github.com/nihui/ncnn-android-ppocrv5.git";
+          models = pkgs.fetchFromGitHub {
+            owner = "nihui";
+            repo = "ncnn-android-ppocrv5";
             rev = "a78a045fc530b93c4cb7449c4f8bd8765159a103";
+            hash = "sha256-I7m8I0CYQC22TA1Y474feL8AqClYZ0kmLrA8J+MreFo=";
           };
+
           helper = pkgs.stdenv.mkDerivation {
             name = "pixyank-ppocr";
             dontUnpack = true;
             nativeBuildInputs = [ pkgs.makeWrapper ];
-            buildInputs = [
-              pkgs.ncnn
-              pkgs.opencv
-              pkgs.vulkan-headers
+            buildInputs = with pkgs; [
+              ncnn
+              opencv
+              vulkan-headers
             ];
             buildPhase = ''
+              runHook preBuild
               modelDir=${models}/app/src/main
-              $CXX -std=c++17 -O3 -I${pkgs.ncnn}/include/ncnn \
+              "$CXX" -std=c++17 -O3 -I${lib.getDev pkgs.ncnn}/include/ncnn \
                 -I${lib.getDev pkgs.opencv}/include/opencv4 -I"$modelDir/jni" \
                 -DMODELS=\"$out/share/pixyank\" ${./scripts/ppocr.cpp} \
                 -lncnn -lopencv_imgproc -lopencv_core -o pixyank-ppocr
+              runHook postBuild
             '';
             installPhase = ''
+              runHook preInstall
               install -Dm755 pixyank-ppocr "$out/bin/pixyank-ppocr"
-              wrapProgram "$out/bin/pixyank-ppocr" --prefix LD_LIBRARY_PATH : "${
-                lib.makeLibraryPath [ pkgs.vulkan-loader ]
-              }"
-              mkdir -p "$out/share/pixyank"
-              cp "$modelDir"/assets/PP_OCRv5_mobile_{det,rec}.ncnn.{param,bin} "$out/share/pixyank/"
+              wrapProgram "$out/bin/pixyank-ppocr" \
+                --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ pkgs.vulkan-loader ]}"
+              install -Dm644 "$modelDir"/assets/PP_OCRv5_mobile_{det,rec}.ncnn.{param,bin} \
+                -t "$out/share/pixyank"
+              runHook postInstall
             '';
           };
-        in
-        {
-          inherit pkgs tesseract;
+
           tools = {
-            PIXYANK_GRIM = "${pkgs.grim}/bin/grim";
-            PIXYANK_XCLIP = "${pkgs.xclip}/bin/xclip";
-            PIXYANK_WL_COPY = "${pkgs.wl-clipboard}/bin/wl-copy";
-            PIXYANK_NCNN = "${helper}/bin/pixyank-ppocr";
+            PIXYANK_GRIM = lib.getExe pkgs.grim;
+            PIXYANK_XCLIP = lib.getExe pkgs.xclip;
+            PIXYANK_WL_COPY = lib.getExe' pkgs.wl-clipboard "wl-copy";
+            PIXYANK_NCNN = lib.getExe' helper "pixyank-ppocr";
             PIXYANK_TESSERACT = lib.getExe tesseract;
           };
-        }
-      );
-    in
-    {
-      packages = forEachSystem (
-        system:
-        let
-          inherit (perSystem.${system}) pkgs tools;
-        in
-        {
-          default = self.packages.${system}.pixyank;
+
           pixyank = pkgs.rustPlatform.buildRustPackage {
             pname = manifest.name;
             inherit (manifest) version;
@@ -83,50 +78,32 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-
-            # Embed the executable paths so desktop shortcuts need no shell setup.
-            inherit (tools)
-              PIXYANK_NCNN
-              PIXYANK_TESSERACT
-              PIXYANK_GRIM
-              PIXYANK_XCLIP
-              PIXYANK_WL_COPY
-              ;
+            env = tools;
             checkFlags = [ "--include-ignored" ];
-
             postInstall = ''
-              install -Dm644 gnome/{metadata.json,extension.js} -t "$out/share/gnome-shell/extensions/windows@pixyank.local"
+              install -Dm644 gnome/{metadata.json,extension.js} -t "$out/share/gnome-shell/extensions/${extension}"
               install -Dm644 LICENSE-Hack.txt "$out/share/licenses/pixyank/Hack.txt"
             '';
 
+            doInstallCheck = true;
+            installCheckPhase = ''
+              runHook preInstallCheck
+              env -i "$out/bin/pixyank" --help | grep -q 'Usage: pixyank'
+              for tool in "$PIXYANK_GRIM" "$PIXYANK_XCLIP" "$PIXYANK_WL_COPY" "$PIXYANK_NCNN" "$PIXYANK_TESSERACT"; do
+                test -x "$tool"
+              done
+              runHook postInstallCheck
+            '';
             meta = {
               description = "Inspect text on X11 and Wayland desktops";
               mainProgram = manifest.name;
               platforms = systems;
             };
           };
-        }
-      );
-
-      apps = forEachSystem (system: {
-        default = {
-          type = "app";
-          program = lib.getExe self.packages.${system}.default;
-          meta.description = self.packages.${system}.default.meta.description;
-        };
-      });
-
-      checks = forEachSystem (system: {
-        inherit (self.packages.${system}) pixyank;
-      });
-
-      devShells = forEachSystem (
-        system:
-        let
-          inherit (perSystem.${system}) pkgs tesseract tools;
         in
         {
-          default = pkgs.mkShell {
+          inherit pixyank;
+          shell = pkgs.mkShell {
             packages = with pkgs; [
               cargo
               rustc
@@ -134,15 +111,29 @@
               clippy
               tesseract
             ];
-            inherit (tools)
-              PIXYANK_NCNN
-              PIXYANK_TESSERACT
-              PIXYANK_GRIM
-              PIXYANK_XCLIP
-              PIXYANK_WL_COPY
-              ;
+            env = tools;
           };
         }
       );
+      forEachSystem = f: lib.mapAttrs (_: f) builds;
+    in
+    {
+      packages = forEachSystem (
+        { pixyank, ... }: {
+          inherit pixyank;
+          default = pixyank;
+        }
+      );
+      apps = forEachSystem (
+        { pixyank, ... }: {
+          default = {
+            type = "app";
+            program = lib.getExe pixyank;
+            meta.description = pixyank.meta.description;
+          };
+        }
+      );
+      checks = forEachSystem ({ pixyank, ... }: { inherit pixyank; });
+      devShells = forEachSystem ({ shell, ... }: { default = shell; });
     };
 }
