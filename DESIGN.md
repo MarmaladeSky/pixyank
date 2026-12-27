@@ -2,8 +2,8 @@
 
 pixyank — Capture text from anywhere at your screen
 
-M1 freezes and dismisses the X11 desktop. The sections below also describe
-planned Wayland support, recognition and copying.
+Through M5, pixyank supports capture, recognition and whole-block copying on
+X11 and Wayland. Later milestones add precise selection and copy confirmation.
 
 ## Goals
 
@@ -50,6 +50,11 @@ planned Wayland support, recognition and copying.
 | Release after dragging | Copy the nonempty selection immediately                    |
 | Click the background   | Dismiss without copying on mouse button release             |
 | Esc                    | Cancel the session without initiating a copy               |
+
+Tab starts at the first block and Shift+Tab starts at the last. Both wrap.
+Keyboard focus highlights the block and shows its text preview. Moving the
+pointer clears keyboard focus and restores hover previews. Hover alone never
+enables keyboard copying.
 
 In M1 the whole screenshot is the background. Releasing the left, middle or
 right mouse button dismisses it just like Esc. Scrolling leaves it open.

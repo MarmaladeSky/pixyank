@@ -1,5 +1,8 @@
 use super::Result;
-use crate::{inspect::Inspector, session::copy_wayland};
+use crate::{
+    inspect::{Inspector, Shortcut},
+    session::copy_wayland,
+};
 use image::{DynamicImage, GenericImageView, RgbaImage, imageops};
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::{fs::File, io::Write, os::fd::AsFd};
@@ -18,13 +21,20 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
+enum Input {
+    Primary(bool, Option<(f64, f64)>),
+    Motion,
+    Shortcut(Shortcut),
+}
+
 #[derive(Default)]
 pub(super) struct Overlay {
     size: (i32, i32),
     configured: bool,
     dismissed: bool,
     pointer: Option<(f64, f64)>,
-    primary: Vec<(bool, Option<(f64, f64)>)>,
+    modifiers: u32,
+    input: Vec<Input>,
 }
 
 pub fn show(
@@ -67,11 +77,20 @@ pub fn show(
             return Ok(inspector.finish()?);
         }
         let original = inspector.dimensions();
-        // Several pointer events can arrive together. Use each event's position
-        // and the size of the frame that was actually on screen.
-        for (down, pointer) in state.primary.drain(..) {
-            let (point, _) = map_pointer(pointer, original, drawn.unwrap_or(original));
-            if inspector.primary(down, point, copy_wayland) {
+        // Preserve keyboard and pointer event order within a dispatch batch.
+        for input in state.input.drain(..) {
+            let done = match input {
+                Input::Motion => {
+                    inspector.pointer_moved();
+                    continue;
+                }
+                Input::Shortcut(key) => inspector.shortcut(key, copy_wayland),
+                Input::Primary(down, pointer) => {
+                    let (point, _) = map_pointer(pointer, original, drawn.unwrap_or(original));
+                    inspector.primary(down, point, copy_wayland)
+                }
+            };
+            if done {
                 return Ok(inspector.finish()?);
             }
         }
@@ -270,15 +289,48 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Overlay {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        use wl_keyboard::Event::*;
         const KEY_ESC: u32 = 1;
-        if let wl_keyboard::Event::Key {
-            key: KEY_ESC,
-            state: Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } = event
-        {
-            state.dismissed = true;
+        match event {
+            Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                ..
+            } => {
+                state.modifiers = mods_depressed | mods_latched | mods_locked;
+            }
+            Leave { .. } => state.modifiers = 0,
+            Key {
+                key,
+                state: Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                if key == KEY_ESC {
+                    state.dismissed = true;
+                } else if let Some(action) = shortcut(key, state.modifiers) {
+                    state.input.push(Input::Shortcut(action));
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+// Linux evdev key codes and standard XKB modifier masks.
+fn shortcut(key: u32, modifiers: u32) -> Option<Shortcut> {
+    const SHIFT: u32 = 1;
+    const CTRL: u32 = 4;
+    const KEY_TAB: u32 = 15;
+    const KEY_ENTER: u32 = 28;
+    const KEY_KPENTER: u32 = 96;
+    const KEY_C: u32 = 46;
+    match key {
+        KEY_TAB if modifiers & SHIFT != 0 => Some(Shortcut::Previous),
+        KEY_TAB => Some(Shortcut::Next),
+        KEY_ENTER | KEY_KPENTER => Some(Shortcut::Copy),
+        KEY_C if modifiers & CTRL != 0 => Some(Shortcut::Copy),
+        _ => None,
     }
 }
 
@@ -302,15 +354,22 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Overlay {
                 surface_x,
                 surface_y,
                 ..
-            } => state.pointer = Some((surface_x, surface_y)),
+            } => {
+                let point = Some((surface_x, surface_y));
+                if state.pointer != point {
+                    state.input.push(Input::Motion);
+                    state.pointer = point;
+                }
+            }
             Leave { .. } => state.pointer = None,
             Button {
                 button: 0x110,
                 state: Value(action),
                 ..
-            } => state
-                .primary
-                .push((action == wl_pointer::ButtonState::Pressed, state.pointer)),
+            } => state.input.push(Input::Primary(
+                action == wl_pointer::ButtonState::Pressed,
+                state.pointer,
+            )),
             Button {
                 button: 0x111..=0x112,
                 state: Value(wl_pointer::ButtonState::Released),
@@ -345,6 +404,15 @@ delegate_noop!(Overlay: ignore wp_viewport::WpViewport);
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn navigation_and_copy_shortcuts() {
+        assert_eq!(shortcut(15, 0), Some(Shortcut::Next));
+        assert_eq!(shortcut(15, 1), Some(Shortcut::Previous));
+        assert_eq!(shortcut(28, 0), Some(Shortcut::Copy));
+        assert_eq!(shortcut(46, 0), None);
+        assert_eq!(shortcut(46, 4), Some(Shortcut::Copy));
+    }
 
     #[test]
     fn maps_pointer_through_scale_and_letterboxing() {

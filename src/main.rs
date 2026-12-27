@@ -13,6 +13,7 @@ const HELP: &str = "pixyank — Capture text from anywhere at your screen
 Usage: pixyank [OPTIONS]
 
 Hover over an outline to preview text. Click its copy icon to copy the whole block.
+Tab and Shift+Tab cycle through blocks. Enter or Ctrl+C copies the focused block.
 Click the background or press Esc to dismiss without copying.
 Uses PP-OCRv5 with Vulkan detection and CPU recognition. Falls back to Tesseract.
 

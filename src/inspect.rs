@@ -18,9 +18,17 @@ enum State {
     Notice(&'static str, Instant, Option<io::Error>),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Next,
+    Previous,
+    Copy,
+}
+
 #[derive(Default)]
 struct Controls {
     buttons: Vec<Rect>,
+    focus: Option<usize>,
     pressed: Option<usize>,
     failed: bool,
 }
@@ -38,7 +46,7 @@ pub struct Inspector {
     image: Arc<RgbaImage>,
     state: State,
     controls: Controls,
-    hover: Option<usize>,
+    active: Option<usize>,
     dirty: bool,
 }
 
@@ -50,7 +58,7 @@ impl Inspector {
             image,
             state,
             controls: Controls::default(),
-            hover: None,
+            active: None,
             dirty: true,
         }
     }
@@ -80,6 +88,26 @@ impl Inspector {
         self.image.dimensions()
     }
 
+    pub fn pointer_moved(&mut self) {
+        self.controls.focus = None;
+    }
+
+    pub fn shortcut(&mut self, key: Shortcut, copy: impl FnOnce(&str) -> io::Result<()>) -> bool {
+        let State::Ready(blocks) = &self.state else {
+            return false;
+        };
+        let count = blocks.len();
+        let focus = self.controls.focus;
+        self.controls.focus = Some(match key {
+            Shortcut::Next => focus.map_or(0, |i| (i + 1) % count),
+            Shortcut::Previous => (focus.unwrap_or(0) + count - 1) % count,
+            Shortcut::Copy => return focus.is_some_and(|i| self.copy_block(i, copy)),
+        });
+        self.dirty |= self.controls.failed;
+        self.controls.failed = false;
+        false
+    }
+
     // Dismiss on release. Only a complete primary click on one button copies.
     pub fn primary(
         &mut self,
@@ -87,6 +115,7 @@ impl Inspector {
         point: Option<(f64, f64)>,
         copy: impl FnOnce(&str) -> io::Result<()>,
     ) -> bool {
+        self.pointer_moved();
         let hit = self.controls.hit(point);
         if down {
             self.controls.pressed = hit;
@@ -94,7 +123,14 @@ impl Inspector {
         }
         if let Some(i) = self.controls.pressed.take()
             && hit == Some(i)
-            && let State::Ready(blocks) = &self.state
+        {
+            return self.copy_block(i, copy);
+        }
+        true
+    }
+
+    fn copy_block(&mut self, i: usize, copy: impl FnOnce(&str) -> io::Result<()>) -> bool {
+        if let State::Ready(blocks) = &self.state
             && let Err(error) = copy(&blocks[i].text)
         {
             eprintln!("pixyank: {error}");
@@ -115,9 +151,7 @@ impl Inspector {
             State::Recognizing(..) => (&[], Some("Recognizing text…")),
             State::Ready(blocks) => (
                 blocks,
-                self.controls
-                    .failed
-                    .then_some("Copy failed. Try the button again."),
+                self.controls.failed.then_some("Copy failed. Try again."),
             ),
             State::Notice(text, ..) => (&[], Some(*text)),
         };
@@ -125,19 +159,23 @@ impl Inspector {
             self.controls.buttons = render::buttons(blocks, self.dimensions(), scale);
             self.controls.pressed = None;
         }
-        let hover = self.controls.hit(pointer).or_else(|| {
-            pointer.and_then(|point| blocks.iter().position(|b| b.bounds.contains(point)))
-        });
-        if !self.dirty && !resized && self.hover == hover {
+        let active = self
+            .controls
+            .focus
+            .or_else(|| self.controls.hit(pointer))
+            .or_else(|| {
+                pointer.and_then(|point| blocks.iter().position(|b| b.bounds.contains(point)))
+            });
+        if !self.dirty && !resized && self.active == active {
             return None;
         }
-        self.hover = hover;
+        self.active = active;
         self.dirty = false;
         Some(render::draw(
             &self.image,
             blocks,
             &self.controls.buttons,
-            hover,
+            active,
             message,
             scale,
         ))
@@ -198,8 +236,7 @@ mod tests {
     use image::Rgba;
     use std::os::unix::net::UnixStream;
 
-    #[test]
-    fn copy_requires_matching_press_and_release_and_allows_retry() {
+    fn ready() -> Inspector {
         let block = |x, text: &str| Block {
             bounds: Rect {
                 x,
@@ -209,13 +246,55 @@ mod tests {
             },
             text: text.into(),
         };
-        let mut inspector = Inspector {
+        Inspector {
             image: Arc::new(RgbaImage::new(400, 180)),
             state: State::Ready(vec![block(30, "one\n  two"), block(220, "other")]),
             controls: Controls::default(),
             dirty: true,
-            hover: None,
-        };
+            active: None,
+        }
+    }
+
+    #[test]
+    fn keyboard_focus_wraps_and_overrides_hover_until_motion() {
+        use Shortcut::*;
+        let mut inspector = ready();
+        let pointer = Some((240., 50.));
+        inspector.redraw(pointer, 1., false);
+        assert_eq!(inspector.active, Some(1));
+        let never = |_: &str| -> io::Result<()> { panic!("unexpected copy") };
+        assert!(!inspector.shortcut(Copy, never));
+        for (key, expected) in [
+            (Next, 0),
+            (Next, 1),
+            (Next, 0),
+            (Previous, 1),
+            (Previous, 0),
+        ] {
+            assert!(!inspector.shortcut(key, never));
+            assert!(inspector.redraw(pointer, 1., false).is_some());
+            assert_eq!(inspector.active, Some(expected));
+        }
+        inspector.pointer_moved();
+        inspector.redraw(Some((241., 50.)), 1., false);
+        assert_eq!(inspector.active, Some(1));
+        assert!(!inspector.shortcut(Copy, never));
+    }
+
+    #[test]
+    fn keyboard_copy_keeps_focus_for_retry() {
+        let mut inspector = ready();
+        assert!(!inspector.shortcut(Shortcut::Previous, |_| unreachable!()));
+        assert!(!inspector.shortcut(Shortcut::Copy, |_| Err(io::Error::other("offline"))));
+        assert!(inspector.shortcut(Shortcut::Copy, |text| {
+            assert_eq!(text, "other");
+            Ok(())
+        }));
+    }
+
+    #[test]
+    fn copy_requires_matching_press_and_release_and_allows_retry() {
+        let mut inspector = ready();
         let frame = inspector.redraw(None, 1., false).unwrap();
         let first = Some((122., 51.));
         let second = Some((312., 51.));
@@ -248,7 +327,7 @@ mod tests {
             image,
             state,
             controls: Controls::default(),
-            hover: None,
+            active: None,
             dirty: false,
         };
         assert!(matches!(inspector.state, State::Recognizing(_, Some(_))));

@@ -1,4 +1,8 @@
-use crate::{inspect::Inspector, session::copy_x11, windows::Windows};
+use crate::{
+    inspect::{Inspector, Shortcut},
+    session::copy_x11,
+    windows::Windows,
+};
 use image::{Rgba, RgbaImage};
 use std::error::Error;
 use x11rb::image::{BitsPerPixel, ColorComponent, Image, ImageOrder, PixelLayout};
@@ -9,6 +13,21 @@ use x11rb::{
 };
 
 const ESCAPE: Keysym = 0xff1b;
+const TAB: Keysym = 0xff09;
+const ISO_LEFT_TAB: Keysym = 0xfe20;
+const RETURN: Keysym = 0xff0d;
+const KP_ENTER: Keysym = 0xff8d;
+
+fn shortcut(symbol: Keysym, state: KeyButMask) -> Option<Shortcut> {
+    match symbol {
+        TAB if state.contains(KeyButMask::SHIFT) => Some(Shortcut::Previous),
+        ISO_LEFT_TAB => Some(Shortcut::Previous),
+        TAB => Some(Shortcut::Next),
+        RETURN | KP_ENTER => Some(Shortcut::Copy),
+        0x63 | 0x43 if state.contains(KeyButMask::CONTROL) => Some(Shortcut::Copy),
+        _ => None,
+    }
+}
 
 pub fn freeze() -> Result<(), Box<dyn Error>> {
     let (conn, screen) = x11rb::connect(None)?;
@@ -83,7 +102,10 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
         };
         match event {
             Event::EnterNotify(e) => pointer = Some((e.event_x.into(), e.event_y.into())),
-            Event::MotionNotify(e) => pointer = Some((e.event_x.into(), e.event_y.into())),
+            Event::MotionNotify(e) => {
+                inspector.pointer_moved();
+                pointer = Some((e.event_x.into(), e.event_y.into()));
+            }
             Event::ButtonPress(e) | Event::ButtonRelease(e) if e.detail == 1 => {
                 pointer = Some((e.event_x.into(), e.event_y.into()));
                 let down = e.response_type & 0x7f == BUTTON_PRESS_EVENT;
@@ -94,7 +116,13 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
             Event::ButtonRelease(e) if matches!(e.detail, 2 | 3) => break,
             Event::KeyPress(key) => {
                 let mapping = conn.get_keyboard_mapping(key.detail, 1)?.reply()?;
-                if mapping.keysyms.first() == Some(&ESCAPE) {
+                let Some(&symbol) = mapping.keysyms.first() else {
+                    continue;
+                };
+                if symbol == ESCAPE
+                    || shortcut(symbol, key.state)
+                        .is_some_and(|key| inspector.shortcut(key, copy_x11))
+                {
                     break;
                 }
             }
@@ -201,6 +229,17 @@ fn encode(pixels: &RgbaImage, native: &mut Image, layout: PixelLayout) {
 mod tests {
     use super::*;
     use x11rb::image::{BitsPerPixel, ColorComponent, ImageOrder, ScanlinePad};
+
+    #[test]
+    fn navigation_and_copy_shortcuts() {
+        let plain = KeyButMask::default();
+        assert_eq!(shortcut(TAB, plain), Some(Shortcut::Next));
+        assert_eq!(shortcut(TAB, KeyButMask::SHIFT), Some(Shortcut::Previous));
+        assert_eq!(shortcut(ISO_LEFT_TAB, plain), Some(Shortcut::Previous));
+        assert_eq!(shortcut(RETURN, plain), Some(Shortcut::Copy));
+        assert_eq!(shortcut(0x63, plain), None);
+        assert_eq!(shortcut(0x63, KeyButMask::CONTROL), Some(Shortcut::Copy));
+    }
 
     #[test]
     fn pixel_roundtrip_with_padding_and_byte_order() {

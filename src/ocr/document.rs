@@ -91,6 +91,7 @@ pub fn parse(
             });
         }
     }
+    blocks.sort_by_key(|b| (b.bounds.y, b.bounds.x));
     if !has_window {
         return Ok(blocks);
     }
@@ -146,8 +147,7 @@ fn starts_item(previous: &[Block], following: &[Block]) -> bool {
 
 // Keep the original fragments until grouping is complete. A new fragment
 // can bridge existing groups or expand a rectangle over another one.
-fn join_lines(mut lines: Vec<Block>, windows: &Windows) -> Vec<Block> {
-    lines.sort_by_key(|line| (line.bounds.y, line.bounds.x));
+fn join_lines(lines: Vec<Block>, windows: &Windows) -> Vec<Block> {
     let mut groups: Vec<(Rect, Vec<Block>)> = Vec::new();
     for line in lines {
         let mut bounds = line.bounds;
@@ -361,10 +361,10 @@ mod tests {
         .unwrap();
         let mut rows = HEADER.to_owned();
         for (x, y, line, text) in [
-            (40, 5, 1, "Left"),
+            (51, 20, 2, "B"),
             (51, 5, 1, "Right"),
             (40, 20, 2, "A"),
-            (51, 20, 2, "B"),
+            (40, 5, 1, "Left"),
         ] {
             rows.push_str(&format!(
                 "5\t1\t1\t1\t{line}\t1\t{x}\t{y}\t8\t8\t90\t{text}\n"
@@ -380,7 +380,12 @@ mod tests {
                 .all(|b| layout.coverage(b.bounds) == Coverage::Inside)
         );
         let unknown = super::parse(&rows, (100, 50), &Windows::default(), 1).unwrap();
-        assert_eq!(unknown.len(), 4);
+        assert!(
+            unknown
+                .iter()
+                .map(|b| b.text.as_str())
+                .eq(["Left", "Right", "A", "B"])
+        );
     }
 
     #[test]

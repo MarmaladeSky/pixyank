@@ -1,6 +1,6 @@
 # pixyank implementation plan
 
-M1–M4 have implementations for desktop testing. M5 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
+M1–M5 have implementations for desktop testing. M6 onward describes planned behavior. Each milestone ends with a working binary and includes the earlier checks for the platforms already supported. Build any new dependencies, models and test assets into the milestone that first needs them. Document setup commands alongside that change.
 
 ## Manual test setup
 
@@ -105,7 +105,7 @@ with a floating window obscuring the middle of a line.
 
 **Launch** with the shortcut and leave the pointer still.
 
-**Check** that Tab visibly focuses the first block, then the second. Shift+Tab should return to the first. Press Enter and verify the first block by pasting. Repeat using Ctrl+C on the second block. Cancel another session with Esc and verify that the previous copy survives.
+**Check** that Tab visibly focuses the first block, then the second. Shift+Tab should return to the first. Press Enter and verify the first block by pasting. Repeat using Ctrl+C on the second block. Check that Shift+Tab from the first block wraps to the last and Tab returns to the first. Move the pointer to restore hover previews. Cancel with Esc and verify that the previous copy survives.
 
 ## M6 — Copy a precise mouse selection
 
