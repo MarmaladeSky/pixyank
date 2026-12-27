@@ -81,7 +81,7 @@ pub fn show(
                 _ => original,
             };
             let (point, scale) = map_pointer(state.pointer, original, size);
-            if let Some(frame) = inspector.redraw(point, scale, drawn != Some(size)) {
+            if let Some(frame) = inspector.redraw(point, ui_scale(scale), drawn != Some(size)) {
                 let (width, height) = size;
                 if let Some(viewport) = &viewport {
                     viewport.set_destination(width as i32, height as i32);
@@ -106,6 +106,12 @@ pub fn show(
             guard.read()?;
         }
     }
+}
+
+// On HiDPI screens, grow controls more slowly than the screenshot scale.
+// Pointer coordinates and OCR bounds always use the full resolution.
+fn ui_scale(scale: f32) -> f32 {
+    scale.min(scale.sqrt())
 }
 
 fn map_pointer(
@@ -352,6 +358,36 @@ mod tests {
                 .1
                 < 0.
         );
+    }
+
+    #[test]
+    fn compact_controls_keep_their_hit_targets_on_scaled_outputs() {
+        use crate::{ocr::Block, render, windows::Rect};
+
+        let block = Block {
+            bounds: Rect {
+                x: 100,
+                y: 100,
+                width: 200,
+                height: 60,
+            },
+            text: "Example".into(),
+        };
+        let image = (3840, 2160);
+        for (surface, side) in [(image, 22), ((2560, 1440), 27), ((1920, 1080), 31)] {
+            let (_, scale) = map_pointer(None, image, surface);
+            let button = render::buttons(std::slice::from_ref(&block), image, ui_scale(scale))[0];
+            assert_eq!(button.width, side);
+            let point = |x: u32| {
+                let pos = (
+                    x as f64 / scale as f64,
+                    (button.y + 5) as f64 / scale as f64,
+                );
+                map_pointer(Some(pos), image, surface).0.unwrap()
+            };
+            assert!(button.contains(point(button.x + side - 1)));
+            assert!(!button.contains(point(button.x + side + 1)));
+        }
     }
 
     #[test]
