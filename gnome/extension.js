@@ -13,14 +13,16 @@ const api = `<node>
 </node>`;
 
 export default class PixyankWindows extends Extension {
+    #service;
+
     enable() {
-        this.service = Gio.DBusExportedObject.wrapJSObject(api, this);
-        this.service.export(Gio.DBus.session, '/org/gnome/Shell/Extensions/Pixyank');
+        this.#service = Gio.DBusExportedObject.wrapJSObject(api, this);
+        this.#service.export(Gio.DBus.session, '/org/gnome/Shell/Extensions/Pixyank');
     }
 
     disable() {
-        this.service.unexport();
-        this.service = null;
+        this.#service.unexport();
+        this.#service = null;
     }
 
     Layout() {

@@ -7,28 +7,7 @@ use skrifa::{
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Transform};
 
-#[derive(Default)]
-struct Pen(PathBuilder);
-
-impl OutlinePen for Pen {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to(x, y);
-    }
-    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
-        self.0.quad_to(a, b, x, y);
-    }
-    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        self.0.cubic_to(a, b, c, d, x, y);
-    }
-    fn close(&mut self) {
-        self.0.close();
-    }
-}
-
-pub fn draw(canvas: &mut PixmapMut, lines: &[Vec<char>], x: f32, y: f32, scale: f32) {
+pub(super) fn draw(canvas: &mut PixmapMut, lines: &[Vec<char>], x: f32, y: f32, scale: f32) {
     let font = FontRef::new(epaint_default_fonts::HACK_REGULAR).unwrap();
     let map = font.charmap();
     let outlines = font.outline_glyphs();
@@ -55,5 +34,26 @@ pub fn draw(canvas: &mut PixmapMut, lines: &[Vec<char>], x: f32, y: f32, scale: 
                 canvas.fill_path(&path, &paint, FillRule::Winding, transform, None);
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct Pen(PathBuilder);
+
+impl OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        self.0.quad_to(a, b, x, y);
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        self.0.cubic_to(a, b, c, d, x, y);
+    }
+    fn close(&mut self) {
+        self.0.close();
     }
 }

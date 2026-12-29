@@ -14,68 +14,7 @@
 #include <stdexcept>
 #include <string>
 
-static int select_gpu() {
-    if (ncnn::create_gpu_instance() == 0) {
-        for (int i = 0; i < ncnn::get_gpu_count(); ++i) {
-            const auto& info = ncnn::get_gpu_info(i);
-            // Exclude CPU Vulkan implementations such as lavapipe.
-            if (info.type() != 3 && ncnn::get_gpu_device(i)) {
-                return i;
-            }
-        }
-    }
-    throw std::runtime_error("no usable Vulkan GPU");
-}
-
-static void load(ncnn::Net& net, int gpu, std::string name, int threads) {
-    net.opt.num_threads = threads;
-    net.opt.use_vulkan_compute = gpu >= 0;
-    if (gpu >= 0) net.set_vulkan_device(gpu);
-    auto path = std::string(MODELS) + "/PP_OCRv5_mobile_" + name + ".ncnn.";
-    if (net.load_param((path + "param").c_str()) || net.load_model((path + "bin").c_str()))
-        throw std::runtime_error("could not load " + name);
-    if (gpu >= 0 && !net.opt.use_vulkan_compute)
-        throw std::runtime_error("Vulkan disabled by ncnn");
-}
-
-static ncnn::Mat infer(const ncnn::Net& net, const ncnn::Mat& input, const char* output_name = "out0") {
-    auto ex = net.create_extractor();
-    ncnn::Mat output;
-    if (ex.input("in0", input) || ex.extract(output_name, output) || output.empty())
-        throw std::runtime_error("inference failed");
-    return output;
-}
-
-static std::vector<cv::Rect> detect(const ncnn::Net& net, const cv::Mat& frame) {
-    // Limit detection cost. Recognition still uses native-resolution crops.
-    double scale = std::min(1., 1440. / std::max(frame.cols, frame.rows));
-    auto align = [scale](int n) { return 32 * int(std::ceil(n * scale / 32)); };
-    int w = align(frame.cols), h = align(frame.rows);
-    auto input = ncnn::Mat::from_pixels_resize(frame.data, ncnn::Mat::PIXEL_RGBA2BGR,
-                                              frame.cols, frame.rows, w, h);
-    const float mean[] = {123.675f, 116.28f, 103.53f};
-    const float norm[] = {1.f / 58.395f, 1.f / 57.12f, 1.f / 57.375f};
-    input.substract_mean_normalize(mean, norm);
-    auto out = infer(net, input);
-    if (out.w != w || out.h != h || out.c != 1)
-        throw std::runtime_error("unexpected detector output");
-    cv::Mat scores(h, w, CV_32F, out.data);
-    cv::Mat mask = scores > 0.3;
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-    std::vector<cv::Rect> lines;
-    for (const auto& contour : contours) {
-        auto r = cv::boundingRect(contour);
-        if (r.height < 3 || r.width < 3 || cv::mean(scores(r), mask(r))[0] < 0.6) continue;
-        // Expand the detector's shrunken text core before recognizing the crop.
-        int pad = r.height / 2;
-        cv::Rect line((r.x - pad) * frame.cols / w, (r.y - pad) * frame.rows / h,
-                      (r.width + 2 * pad) * frame.cols / w, (r.height + 2 * pad) * frame.rows / h);
-        line &= cv::Rect({}, frame.size());
-        if (!line.empty()) lines.push_back(line);
-    }
-    return lines;
-}
+namespace {
 
 struct Symbol {
     const char* text;
@@ -84,34 +23,13 @@ struct Symbol {
 
 using Line = std::vector<Symbol>;
 
-static Line recognize(const ncnn::Net& net, const cv::Mat& line) {
-    int width = std::clamp(48 * line.cols / line.rows, 32, 2048);
-    auto input = ncnn::Mat::from_pixels_resize(line.data, ncnn::Mat::PIXEL_RGBA2BGR,
-                                              line.cols, line.rows, int(line.step), width, 48);
-    const float mean[] = {127.5f, 127.5f, 127.5f};
-    const float norm[] = {1.f / 127.5f, 1.f / 127.5f, 1.f / 127.5f};
-    input.substract_mean_normalize(mean, norm);
-    // Blob 231 is the classifier output in the pinned mobile model.
-    // Greedy CTC only needs the argmax, which softmax preserves.
-    auto out = infer(net, input, "231");
-    if (out.c != 1 || out.w < 2 || size_t(out.w) > std::size(character_dict) + 2)
-        throw std::runtime_error("unexpected recognizer output");
+int select_gpu();
+void load(ncnn::Net& net, int gpu, std::string name, int threads);
+std::vector<cv::Rect> detect(const ncnn::Net& net, const cv::Mat& frame);
+Line recognize(const ncnn::Net& net, const cv::Mat& line);
+ncnn::Mat infer(const ncnn::Net& net, const ncnn::Mat& input, const char* output_name = "out0");
 
-    // CTC decoding. A blank separates repeated characters.
-    Line text;
-    cv::Mat logits(out.h, out.w, CV_32F, out.data);
-    int previous = 0;
-    for (int i = 0; i < out.h; ++i) {
-        cv::Point best;
-        cv::minMaxLoc(logits.row(i), nullptr, nullptr, nullptr, &best);
-        int id = best.x;
-        if (id && id != previous)
-            text.push_back({size_t(id) <= std::size(character_dict) ? character_dict[id - 1] : " ",
-                            (2 * i + 1) * line.cols / (2 * out.h)});
-        previous = id;
-    }
-    return text;
-}
+} // namespace
 
 int main(int argc, char** argv) try {
     if (argc != 3) return 2;
@@ -162,3 +80,99 @@ int main(int argc, char** argv) try {
     std::cerr << "pixyank: PP-OCRv5: " << e.what() << '\n';
     return 1;
 }
+
+namespace {
+
+int select_gpu() {
+    if (ncnn::create_gpu_instance() == 0) {
+        for (int i = 0; i < ncnn::get_gpu_count(); ++i) {
+            const auto& info = ncnn::get_gpu_info(i);
+            // Exclude CPU Vulkan implementations such as lavapipe.
+            if (info.type() != 3 && ncnn::get_gpu_device(i)) {
+                return i;
+            }
+        }
+    }
+    throw std::runtime_error("no usable Vulkan GPU");
+}
+
+void load(ncnn::Net& net, int gpu, std::string name, int threads) {
+    net.opt.num_threads = threads;
+    net.opt.use_vulkan_compute = gpu >= 0;
+    if (gpu >= 0) net.set_vulkan_device(gpu);
+    auto path = std::string(MODELS) + "/PP_OCRv5_mobile_" + name + ".ncnn.";
+    if (net.load_param((path + "param").c_str()) || net.load_model((path + "bin").c_str()))
+        throw std::runtime_error("could not load " + name);
+    if (gpu >= 0 && !net.opt.use_vulkan_compute)
+        throw std::runtime_error("Vulkan disabled by ncnn");
+}
+
+std::vector<cv::Rect> detect(const ncnn::Net& net, const cv::Mat& frame) {
+    // Limit detection cost. Recognition still uses native-resolution crops.
+    double scale = std::min(1., 1440. / std::max(frame.cols, frame.rows));
+    auto align = [scale](int n) { return 32 * int(std::ceil(n * scale / 32)); };
+    int w = align(frame.cols), h = align(frame.rows);
+    auto input = ncnn::Mat::from_pixels_resize(frame.data, ncnn::Mat::PIXEL_RGBA2BGR,
+                                              frame.cols, frame.rows, w, h);
+    const float mean[] = {123.675f, 116.28f, 103.53f};
+    const float norm[] = {1.f / 58.395f, 1.f / 57.12f, 1.f / 57.375f};
+    input.substract_mean_normalize(mean, norm);
+    auto out = infer(net, input);
+    if (out.w != w || out.h != h || out.c != 1)
+        throw std::runtime_error("unexpected detector output");
+    cv::Mat scores(h, w, CV_32F, out.data);
+    cv::Mat mask = scores > 0.3;
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    std::vector<cv::Rect> lines;
+    for (const auto& contour : contours) {
+        auto r = cv::boundingRect(contour);
+        if (r.height < 3 || r.width < 3 || cv::mean(scores(r), mask(r))[0] < 0.6) continue;
+        // Expand the detector's shrunken text core before recognizing the crop.
+        int pad = r.height / 2;
+        cv::Rect line((r.x - pad) * frame.cols / w, (r.y - pad) * frame.rows / h,
+                      (r.width + 2 * pad) * frame.cols / w, (r.height + 2 * pad) * frame.rows / h);
+        line &= cv::Rect({}, frame.size());
+        if (!line.empty()) lines.push_back(line);
+    }
+    return lines;
+}
+
+Line recognize(const ncnn::Net& net, const cv::Mat& line) {
+    int width = std::clamp(48 * line.cols / line.rows, 32, 2048);
+    auto input = ncnn::Mat::from_pixels_resize(line.data, ncnn::Mat::PIXEL_RGBA2BGR,
+                                              line.cols, line.rows, int(line.step), width, 48);
+    const float mean[] = {127.5f, 127.5f, 127.5f};
+    const float norm[] = {1.f / 127.5f, 1.f / 127.5f, 1.f / 127.5f};
+    input.substract_mean_normalize(mean, norm);
+    // Blob 231 is the classifier output in the pinned mobile model.
+    // Greedy CTC only needs the argmax, which softmax preserves.
+    auto out = infer(net, input, "231");
+    if (out.c != 1 || out.w < 2 || size_t(out.w) > std::size(character_dict) + 2)
+        throw std::runtime_error("unexpected recognizer output");
+
+    // CTC decoding. A blank separates repeated characters.
+    Line text;
+    cv::Mat logits(out.h, out.w, CV_32F, out.data);
+    int previous = 0;
+    for (int i = 0; i < out.h; ++i) {
+        cv::Point best;
+        cv::minMaxLoc(logits.row(i), nullptr, nullptr, nullptr, &best);
+        int id = best.x;
+        if (id && id != previous)
+            text.push_back({size_t(id) <= std::size(character_dict) ? character_dict[id - 1] : " ",
+                            (2 * i + 1) * line.cols / (2 * out.h)});
+        previous = id;
+    }
+    return text;
+}
+
+ncnn::Mat infer(const ncnn::Net& net, const ncnn::Mat& input, const char* output_name) {
+    auto ex = net.create_extractor();
+    ncnn::Mat output;
+    if (ex.input("in0", input) || ex.extract(output_name, output) || output.empty())
+        throw std::runtime_error("inference failed");
+    return output;
+}
+
+} // namespace

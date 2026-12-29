@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod document;
-pub use document::Block;
-#[cfg(test)]
-pub use document::parse;
+pub(crate) use document::Block;
 
 use crate::windows::Windows;
 use image::RgbaImage;
 use std::{
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     process::{Child, Command, Stdio},
     sync::Arc,
     thread::{self, JoinHandle},
 };
+
+pub(crate) struct Job {
+    engine: Engine,
+    child: Child,
+    worker: Option<JoinHandle<io::Result<Vec<Block>>>>,
+    ready: UnixStream,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Engine {
@@ -21,21 +29,14 @@ enum Engine {
     Ncnn,
 }
 
-pub struct Job {
-    engine: Engine,
-    child: Child,
-    worker: Option<JoinHandle<io::Result<Vec<Block>>>>,
-    pub ready: UnixStream,
-}
-
-pub fn helper() -> Option<std::ffi::OsString> {
+pub(crate) fn helper() -> Option<std::ffi::OsString> {
     std::env::var_os("PIXYANK_NCNN")
         .or_else(|| option_env!("PIXYANK_NCNN").map(Into::into))
         .filter(|path| !path.is_empty())
 }
 
 impl Job {
-    pub fn ncnn(
+    pub(crate) fn ncnn(
         executable: &std::ffi::OsStr,
         image: Arc<RgbaImage>,
         windows: Windows,
@@ -51,7 +52,7 @@ impl Job {
         Self::spawn(command, image, windows, Engine::Ncnn)
     }
 
-    pub fn tesseract(image: Arc<RgbaImage>, windows: Windows) -> io::Result<Self> {
+    pub(crate) fn tesseract(image: Arc<RgbaImage>, windows: Windows) -> io::Result<Self> {
         let executable = std::env::var_os("PIXYANK_TESSERACT").unwrap_or_else(|| {
             option_env!("PIXYANK_TESSERACT")
                 .unwrap_or("tesseract")
@@ -68,6 +69,26 @@ impl Job {
                 "stdin", "stdout", "-l", "eng", "--dpi", dpi, "--psm", "11", "tsv", "makebox",
             ]);
         Self::spawn(command, image, windows, Engine::Tesseract)
+    }
+
+    pub(crate) fn ready_fd(&self) -> BorrowedFd<'_> {
+        self.ready.as_fd()
+    }
+
+    pub(crate) fn finish(&mut self) -> io::Result<Vec<Block>> {
+        let result = self
+            .worker
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| io::Error::other("OCR worker failed"))?;
+        if !self.child.wait()?.success() {
+            return Err(io::Error::other(match self.engine {
+                Engine::Tesseract => "Tesseract failed. Check the English language data.",
+                Engine::Ncnn => "PP-OCRv5 failed",
+            }));
+        }
+        result
     }
 
     fn spawn(
@@ -117,21 +138,15 @@ impl Job {
             ready,
         })
     }
+}
 
-    pub fn finish(&mut self) -> io::Result<Vec<Block>> {
-        let result = self
-            .worker
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| io::Error::other("OCR worker failed"))?;
-        if !self.child.wait()?.success() {
-            return Err(io::Error::other(match self.engine {
-                Engine::Tesseract => "Tesseract failed. Check the English language data.",
-                Engine::Ncnn => "PP-OCRv5 failed",
-            }));
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        result
     }
 }
 
@@ -195,75 +210,14 @@ fn quarter(a: u8, b: u8) -> u8 {
     ((3 * u16::from(a) + u16::from(b) + 2) / 4) as u8
 }
 
-impl Drop for Job {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
+#[cfg(test)]
+pub(crate) fn test_blocks(rows: &str, size: (u32, u32), windows: &Windows) -> Vec<Block> {
+    document::parse(rows, size, windows, 1).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hacker_news(engine: Engine) -> io::Result<()> {
-        let image = Arc::new(
-            image::open("tests/fixtures/hacker_news_in_browser.png")
-                .map_err(io::Error::other)?
-                .into_rgba8(),
-        );
-        let frame = (0, 0, 3840, 2160);
-        let windows = Windows::project(frame, [frame], image.dimensions()).unwrap();
-        check_stories(engine, image.clone(), windows)?;
-        check_stories(engine, image, Windows::default())
-    }
-
-    fn check_stories(engine: Engine, image: Arc<RgbaImage>, windows: Windows) -> io::Result<()> {
-        let start = std::time::Instant::now();
-        let mut job = match engine {
-            Engine::Tesseract => Job::tesseract(image, windows)?,
-            Engine::Ncnn => Job::ncnn(
-                &helper().expect("Set PIXYANK_NCNN or run inside nix develop"),
-                image,
-                windows,
-            )?,
-        };
-
-        // Ignore browser controls and the site navigation above the stories.
-        let mut stories = job.finish()?;
-        eprintln!("{engine:?} OCR took {:?}", start.elapsed());
-        stories.retain(|block| block.bounds.y >= 250);
-        assert_eq!(
-            stories.len(),
-            21,
-            "{:?}",
-            stories.iter().map(|s| &s.text).collect::<Vec<_>>()
-        );
-        // Same screenshot coordinates for both engines, including a partial word.
-        let first = &stories[0];
-        let select = |x| first.selected(first.caret((x, 285.))..first.caret((665., 285.)));
-        assert_eq!(select(558.), "arrives");
-        assert_eq!(select(610.), "ves");
-        for (i, story) in stories.iter().enumerate() {
-            let y = 285. + 91. * i as f64;
-            let [title, metadata] = story.text.lines().collect::<Vec<_>>()[..] else {
-                panic!("Expected a title and metadata in {story:?}");
-            };
-            assert!(
-                !title.is_empty() && metadata.contains("points"),
-                "{story:?}"
-            );
-            assert!(story.bounds.contains((420., y)), "{story:?}");
-            assert!(story.bounds.contains((420., y + 38.)), "{story:?}");
-        }
-        for pair in stories.windows(2) {
-            assert!(!pair[0].bounds.intersects(pair[1].bounds), "{pair:?}");
-        }
-        Ok(())
-    }
 
     #[test]
     #[ignore = "requires the PP-OCRv5 helper and models"]
@@ -326,8 +280,8 @@ mod tests {
         .unwrap();
         let blocks = job.finish().unwrap();
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].text, "Left line");
-        assert_eq!(blocks[0].bounds.x, 5);
+        assert_eq!(blocks[0].text(), "Left line");
+        assert_eq!(blocks[0].bounds().x, 5);
     }
 
     #[test]
@@ -357,5 +311,61 @@ mod tests {
         let error = result.err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("PIXYANK_TESSERACT"));
+    }
+
+    fn hacker_news(engine: Engine) -> io::Result<()> {
+        let image = Arc::new(
+            image::open("tests/fixtures/hacker_news_in_browser.png")
+                .map_err(io::Error::other)?
+                .into_rgba8(),
+        );
+        let frame = (0, 0, 3840, 2160);
+        let windows = Windows::project(frame, [frame], image.dimensions()).unwrap();
+        check_stories(engine, image.clone(), windows)?;
+        check_stories(engine, image, Windows::default())
+    }
+
+    fn check_stories(engine: Engine, image: Arc<RgbaImage>, windows: Windows) -> io::Result<()> {
+        let start = std::time::Instant::now();
+        let mut job = match engine {
+            Engine::Tesseract => Job::tesseract(image, windows)?,
+            Engine::Ncnn => Job::ncnn(
+                &helper().expect("Set PIXYANK_NCNN or run inside nix develop"),
+                image,
+                windows,
+            )?,
+        };
+
+        // Ignore browser controls and the site navigation above the stories.
+        let mut stories = job.finish()?;
+        eprintln!("{engine:?} OCR took {:?}", start.elapsed());
+        stories.retain(|block| block.bounds().y >= 250);
+        assert_eq!(
+            stories.len(),
+            21,
+            "{:?}",
+            stories.iter().map(|s| s.text()).collect::<Vec<_>>()
+        );
+        // Same screenshot coordinates for both engines, including a partial word.
+        let first = &stories[0];
+        let select = |x| first.selected(first.caret((x, 285.))..first.caret((665., 285.)));
+        assert_eq!(select(558.), "arrives");
+        assert_eq!(select(610.), "ves");
+        for (i, story) in stories.iter().enumerate() {
+            let y = 285. + 91. * i as f64;
+            let [title, metadata] = story.text().lines().collect::<Vec<_>>()[..] else {
+                panic!("Expected a title and metadata in {story:?}");
+            };
+            assert!(
+                !title.is_empty() && metadata.contains("points"),
+                "{story:?}"
+            );
+            assert!(story.bounds().contains((420., y)), "{story:?}");
+            assert!(story.bounds().contains((420., y + 38.)), "{story:?}");
+        }
+        for pair in stories.windows(2) {
+            assert!(!pair[0].bounds().intersects(pair[1].bounds()), "{pair:?}");
+        }
+        Ok(())
     }
 }

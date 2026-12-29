@@ -7,9 +7,9 @@ use std::{
 };
 
 #[derive(Debug)]
-pub struct Block {
-    pub bounds: Rect,
-    pub text: String,
+pub(crate) struct Block {
+    bounds: Rect,
+    text: String,
     symbols: Vec<Symbol>,
 }
 
@@ -19,126 +19,9 @@ struct Symbol {
     bytes: Range<usize>,
 }
 
-impl Block {
-    pub fn new(bounds: Rect, text: &str) -> Self {
-        Self {
-            bounds,
-            text: text.into(),
-            symbols: Vec::new(),
-        }
-    }
-
-    fn append(&mut self, other: &Self, separator: char) {
-        if !self.text.is_empty() {
-            self.text.push(separator);
-        }
-        let offset = self.text.len();
-        self.symbols.extend(other.symbols.iter().map(|s| Symbol {
-            bounds: s.bounds,
-            bytes: s.bytes.start + offset..s.bytes.end + offset,
-        }));
-        self.text.push_str(&other.text);
-    }
-
-    // Return a boundary between symbols, independent of UTF-8 byte lengths.
-    pub fn caret(&self, (x, y): (f64, f64)) -> usize {
-        let Some((i, symbol)) = self.symbols.iter().enumerate().min_by_key(|(_, s)| {
-            let b = s.bounds;
-            let dx = x - (b.x as f64 + b.width as f64 / 2.);
-            let dy = y - (b.y as f64 + b.height as f64 / 2.);
-            (dy.abs() as u32, dx.abs() as u32)
-        }) else {
-            return 0;
-        };
-        let b = symbol.bounds;
-        i + usize::from(x >= b.x as f64 + b.width as f64 / 2.)
-    }
-
-    pub fn selected(&self, range: Range<usize>) -> &str {
-        let symbols = &self.symbols[range];
-        match (symbols.first(), symbols.last()) {
-            (Some(first), Some(last)) => &self.text[first.bytes.start..last.bytes.end],
-            _ => "",
-        }
-    }
-
-    pub fn highlights(&self, range: Range<usize>) -> impl Iterator<Item = Rect> + '_ {
-        self.symbols[range]
-            .chunk_by(|a, b| !self.text[a.bytes.end..b.bytes.start].contains('\n'))
-            .map(|row| row.iter().fold(row[0].bounds, |r, s| r.union(s.bounds)))
-    }
-}
-
-// Use the parent line for vertical hit testing. Individual letter heights
-// vary enough to make dragging across a row unreliable.
-fn symbol_box(row: &str, remaining: &str, bounds: Rect, scale: u32) -> Option<(Rect, usize)> {
-    let mut fields = row.split_whitespace();
-    let label = fields.next()?;
-    let x = (fields.next()?.parse::<u32>().ok()? / scale).max(bounds.x);
-    let right = fields
-        .nth(1)?
-        .parse::<u32>()
-        .ok()?
-        .div_ceil(scale)
-        .min(bounds.x + bounds.width);
-    if x >= right || !remaining.starts_with(label) {
-        return None;
-    }
-    Some((
-        Rect {
-            x,
-            width: right - x,
-            ..bounds
-        },
-        label.len(),
-    ))
-}
-
-fn token<'a>(
-    bounds: Rect,
-    text: &str,
-    boxes: &mut impl Iterator<Item = &'a str>,
-    scale: u32,
-) -> Block {
-    let mut block = Block::new(bounds, text);
-    let count = text.chars().count() as u64;
-    let edge = |i: usize| bounds.x + (bounds.width as u64 * i as u64 / count) as u32;
-    let mut end = 0;
-    for (i, (start, ch)) in text.char_indices().enumerate() {
-        if start < end || ch.is_whitespace() {
-            continue;
-        }
-        let (bounds, len) = boxes
-            .next()
-            .and_then(|row| symbol_box(row, &text[start..], bounds, scale))
-            .unwrap_or_else(|| {
-                // Older helpers only emit TSV. Estimate positions inside this token.
-                let x = edge(i);
-                (
-                    Rect {
-                        x,
-                        width: (edge(i + 1) - x).max(1),
-                        ..bounds
-                    },
-                    ch.len_utf8(),
-                )
-            });
-        end = start + len;
-        block.symbols.push(Symbol {
-            bounds,
-            bytes: start..end,
-        });
-    }
-    block
-}
-
-fn invalid() -> Error {
-    Error::new(ErrorKind::InvalidData, "Invalid OCR TSV output")
-}
-
 // Word rows are already in reading order. Use their union to exclude whitespace
 // and image regions that Tesseract sometimes includes in its block bounds.
-pub fn parse(
+pub(super) fn parse(
     tsv: &str,
     (width, height): (u32, u32),
     windows: &Windows,
@@ -241,59 +124,80 @@ pub fn parse(
     Ok(blocks)
 }
 
-// A bullet or number may be separated from its title by an icon.
-fn list_marker(parts: &[Block], title: Rect) -> bool {
-    let [marker] = parts else { return false };
-    let b = marker.bounds;
-    b.width <= 2 * b.height
-        && title.width >= 4 * b.height
-        && title.x >= b.x + b.width
-        && title.x - (b.x + b.width) <= (5 * b.height / 2).min(60)
-        && b.y.abs_diff(title.y) <= b.height / 2
-        && !marker.text.chars().any(char::is_alphabetic)
-}
-
-// Include detached list markers when measuring the first row.
-fn first_row(parts: &[Block]) -> Rect {
-    let top = parts.iter().min_by_key(|p| p.bounds.y).unwrap().bounds;
-    parts
-        .iter()
-        .map(|p| p.bounds)
-        .filter(|b| b.y < top.y + top.height / 2)
-        .fold(top, Rect::union)
-}
-
-// A larger line returning to the margin after an indented caption or a
-// wider gap starts another item, even if their padded outlines touch.
-fn starts_item(previous: &[Block], following: &[Block]) -> bool {
-    if previous.len() < 2 {
-        return false;
+impl Block {
+    pub(crate) fn bounds(&self) -> Rect {
+        self.bounds
     }
-    let last = previous.iter().max_by_key(|p| p.bounds.y).unwrap().bounds;
-    let next = first_row(following);
-    let gap = next.y.saturating_sub(last.y + last.height);
-    if gap == 0 {
-        return false;
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
     }
-    let first = first_row(previous);
-    let indent = last.x.saturating_sub(first.x);
-    (indent >= last.height || gap > last.height / 2)
-        && next.x <= first.x + first.height
-        && last.height * 6 <= first.height * 5
-        && last.height < next.height
+
+    // Return a boundary between symbols, independent of UTF-8 byte lengths.
+    pub(crate) fn caret(&self, (x, y): (f64, f64)) -> usize {
+        let Some((i, symbol)) = self.symbols.iter().enumerate().min_by_key(|(_, s)| {
+            let b = s.bounds;
+            let dx = x - (b.x as f64 + b.width as f64 / 2.);
+            let dy = y - (b.y as f64 + b.height as f64 / 2.);
+            (dy.abs() as u32, dx.abs() as u32)
+        }) else {
+            return 0;
+        };
+        let b = symbol.bounds;
+        i + usize::from(x >= b.x as f64 + b.width as f64 / 2.)
+    }
+
+    pub(crate) fn selected(&self, range: Range<usize>) -> &str {
+        let symbols = &self.symbols[range];
+        match (symbols.first(), symbols.last()) {
+            (Some(first), Some(last)) => &self.text[first.bytes.start..last.bytes.end],
+            _ => "",
+        }
+    }
+
+    pub(crate) fn highlights(&self, range: Range<usize>) -> impl Iterator<Item = Rect> + '_ {
+        self.symbols[range]
+            .chunk_by(|a, b| !self.text[a.bytes.end..b.bytes.start].contains('\n'))
+            .map(|row| row.iter().fold(row[0].bounds, |r, s| r.union(s.bounds)))
+    }
 }
 
-// When no window owns either line, require a shared column. A narrow
-// gutter between two panes should never be enough to merge them.
-fn same_column(a: Rect, b: Rect) -> bool {
-    let overlap = (a.x + a.width)
-        .min(b.x + b.width)
-        .saturating_sub(a.x.max(b.x));
-    let height = a.height.min(b.height);
-    a.near(b)
-        && overlap >= a.width.min(b.width).div_ceil(2)
-        && (a.x.abs_diff(b.x) <= 3 * height
-            || (a.x + a.width / 2).abs_diff(b.x + b.width / 2) <= height)
+fn token<'a>(
+    bounds: Rect,
+    text: &str,
+    boxes: &mut impl Iterator<Item = &'a str>,
+    scale: u32,
+) -> Block {
+    let mut block = Block::new(bounds, text);
+    let count = text.chars().count() as u64;
+    let edge = |i: usize| bounds.x + (bounds.width as u64 * i as u64 / count) as u32;
+    let mut end = 0;
+    for (i, (start, ch)) in text.char_indices().enumerate() {
+        if start < end || ch.is_whitespace() {
+            continue;
+        }
+        let (bounds, len) = boxes
+            .next()
+            .and_then(|row| symbol_box(row, &text[start..], bounds, scale))
+            .unwrap_or_else(|| {
+                // Older helpers only emit TSV. Estimate positions inside this token.
+                let x = edge(i);
+                (
+                    Rect {
+                        x,
+                        width: (edge(i + 1) - x).max(1),
+                        ..bounds
+                    },
+                    ch.len_utf8(),
+                )
+            });
+        end = start + len;
+        block.symbols.push(Symbol {
+            bounds,
+            bytes: start..end,
+        });
+    }
+    block
 }
 
 // Keep the original fragments until grouping is complete. A new fragment
@@ -360,19 +264,131 @@ fn reading_order(bounds: Rect, mut parts: Vec<Block>) -> Block {
     block
 }
 
+// A bullet or number may be separated from its title by an icon.
+fn list_marker(parts: &[Block], title: Rect) -> bool {
+    let [marker] = parts else { return false };
+    let b = marker.bounds;
+    b.width <= 2 * b.height
+        && title.width >= 4 * b.height
+        && title.x >= b.x + b.width
+        && title.x - (b.x + b.width) <= (5 * b.height / 2).min(60)
+        && b.y.abs_diff(title.y) <= b.height / 2
+        && !marker.text.chars().any(char::is_alphabetic)
+}
+
+// A larger line returning to the margin after an indented caption or a
+// wider gap starts another item, even if their padded outlines touch.
+fn starts_item(previous: &[Block], following: &[Block]) -> bool {
+    if previous.len() < 2 {
+        return false;
+    }
+    let last = previous.iter().max_by_key(|p| p.bounds.y).unwrap().bounds;
+    let next = first_row(following);
+    let gap = next.y.saturating_sub(last.y + last.height);
+    if gap == 0 {
+        return false;
+    }
+    let first = first_row(previous);
+    let indent = last.x.saturating_sub(first.x);
+    (indent >= last.height || gap > last.height / 2)
+        && next.x <= first.x + first.height
+        && last.height * 6 <= first.height * 5
+        && last.height < next.height
+}
+
+// When no window owns either line, require a shared column. A narrow
+// gutter between two panes should never be enough to merge them.
+fn same_column(a: Rect, b: Rect) -> bool {
+    let overlap = (a.x + a.width)
+        .min(b.x + b.width)
+        .saturating_sub(a.x.max(b.x));
+    let height = a.height.min(b.height);
+    a.near(b)
+        && overlap >= a.width.min(b.width).div_ceil(2)
+        && (a.x.abs_diff(b.x) <= 3 * height
+            || (a.x + a.width / 2).abs_diff(b.x + b.width / 2) <= height)
+}
+
+// Include detached list markers when measuring the first row.
+fn first_row(parts: &[Block]) -> Rect {
+    let top = parts.iter().min_by_key(|p| p.bounds.y).unwrap().bounds;
+    parts
+        .iter()
+        .map(|p| p.bounds)
+        .filter(|b| b.y < top.y + top.height / 2)
+        .fold(top, Rect::union)
+}
+
+impl Block {
+    #[cfg(test)]
+    pub(crate) fn for_test(x: u32, y: u32, width: u32, height: u32, text: &str) -> Self {
+        Self::new(
+            Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            text,
+        )
+    }
+
+    fn new(bounds: Rect, text: &str) -> Self {
+        Self {
+            bounds,
+            text: text.into(),
+            symbols: Vec::new(),
+        }
+    }
+
+    fn append(&mut self, other: &Self, separator: char) {
+        if !self.text.is_empty() {
+            self.text.push(separator);
+        }
+        let offset = self.text.len();
+        self.symbols.extend(other.symbols.iter().map(|s| Symbol {
+            bounds: s.bounds,
+            bytes: s.bytes.start + offset..s.bytes.end + offset,
+        }));
+        self.text.push_str(&other.text);
+    }
+}
+
+// Use the parent line for vertical hit testing. Individual letter heights
+// vary enough to make dragging across a row unreliable.
+fn symbol_box(row: &str, remaining: &str, bounds: Rect, scale: u32) -> Option<(Rect, usize)> {
+    let mut fields = row.split_whitespace();
+    let label = fields.next()?;
+    let x = (fields.next()?.parse::<u32>().ok()? / scale).max(bounds.x);
+    let right = fields
+        .nth(1)?
+        .parse::<u32>()
+        .ok()?
+        .div_ceil(scale)
+        .min(bounds.x + bounds.width);
+    if x >= right || !remaining.starts_with(label) {
+        return None;
+    }
+    Some((
+        Rect {
+            x,
+            width: right - x,
+            ..bounds
+        },
+        label.len(),
+    ))
+}
+
+fn invalid() -> Error {
+    Error::new(ErrorKind::InvalidData, "Invalid OCR TSV output")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn parse(tsv: &str, size: (u32, u32)) -> Result<Vec<Block>> {
-        let frame = (0, 0, size.0 as i32, size.1 as i32);
-        super::parse(
-            tsv,
-            size,
-            &Windows::project(frame, [frame], size).unwrap(),
-            1,
-        )
-    }
+
     const HEADER: &str = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
+
     #[test]
     fn scaled_boxes_keep_multi_codepoint_symbols_intact() {
         let rows = format!(
@@ -397,6 +413,7 @@ mod tests {
         assert!(!blocks[0].bounds.contains((21., 13.)));
         assert!(parse(&format!("{HEADER}{rows}"), (10, 10)).is_err());
     }
+
     #[test]
     fn repeated_headlines_keep_their_own_captions_and_separate_outlines() {
         // Two adjacent items from a 4K browser capture, in detector order.
@@ -607,5 +624,15 @@ mod tests {
         assert!(parse(HEADER, (1, 1)).unwrap().is_empty());
         assert!(parse("invalid", (1, 1)).is_err());
         assert!(parse(&format!("{HEADER}5\t1"), (1, 1)).is_err());
+    }
+
+    fn parse(tsv: &str, size: (u32, u32)) -> Result<Vec<Block>> {
+        let frame = (0, 0, size.0 as i32, size.1 as i32);
+        super::parse(
+            tsv,
+            size,
+            &Windows::project(frame, [frame], size).unwrap(),
+            1,
+        )
     }
 }

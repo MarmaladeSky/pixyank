@@ -8,21 +8,21 @@ use std::{
     time::Instant,
 };
 
-pub enum Wait<'a> {
+pub(crate) enum Wait<'a> {
     Input,
     Until(Instant),
     OrSignal(BorrowedFd<'a>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Ready {
+pub(crate) enum Ready {
     Input,
     Signal,
     Timeout,
 }
 
 impl Wait<'_> {
-    pub fn poll(self, display: &impl AsFd) -> io::Result<Ready> {
+    pub(crate) fn poll(self, display: &impl AsFd) -> io::Result<Ready> {
         let mut fds = vec![PollFd::new(display, PollFlags::IN)];
         let timeout = match self {
             Self::Input => None,

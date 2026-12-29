@@ -7,7 +7,7 @@ mod windows;
 use crate::display::{Capture, Overlay, Result};
 use wayland_client::{Connection, globals::registry_queue_init};
 
-pub fn capture() -> Result<Option<Capture<impl Overlay>>> {
+pub(crate) fn capture() -> Result<Option<Capture<impl Overlay>>> {
     let inherited_socket = std::env::var_os("WAYLAND_SOCKET").is_some();
     let conn =
         Connection::connect_to_env().map_err(|e| format!("Cannot connect to Wayland: {e}"))?;

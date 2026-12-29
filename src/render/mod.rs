@@ -6,14 +6,14 @@ use crate::{ocr::Block, windows::Rect as Bounds};
 use image::RgbaImage;
 use tiny_skia::{Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
 
-pub struct Layout {
+pub(crate) struct Layout {
     outputs: Vec<Bounds>,
-    pub buttons: Vec<Bounds>,
-    pub notice: Bounds,
+    buttons: Vec<Bounds>,
+    notice: Bounds,
 }
 
 impl Layout {
-    pub fn new(size: (u32, u32), outputs: &[Bounds]) -> Self {
+    pub(crate) fn new(size: (u32, u32), outputs: &[Bounds]) -> Self {
         Self {
             buttons: Vec::new(),
             outputs: outputs.to_vec(),
@@ -21,63 +21,7 @@ impl Layout {
         }
     }
 
-    pub fn hit(&self, point: Option<(f64, f64)>) -> Option<usize> {
-        let point = point?;
-        self.buttons
-            .iter()
-            .rposition(|button| button.contains(point))
-    }
-
-    pub fn screen(&self, block: &Block) -> Bounds {
-        let b = block.bounds;
-        self.outputs
-            .iter()
-            .copied()
-            .find(|r| r.contains((b.x.into(), b.y.into())))
-            .unwrap_or(self.notice)
-    }
-
-    // Lay out once per frame size. Rendering and input share the exact same boxes.
-    pub fn place_buttons(&mut self, blocks: &[Block], scale: f32) {
-        let gap = (2. * scale).ceil() as u32;
-        let mut placed = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let area = self.screen(block);
-            let side = ((22. * scale).round() as u32).clamp(1, area.width.min(area.height));
-            let b = block.bounds;
-            let right = b.x + b.width;
-            let bottom = b.y + b.height;
-            let y = b.y.saturating_sub(side.saturating_sub(b.height) / 2);
-            let x = right.saturating_sub(side);
-            let candidates = [
-                (right + gap, y),
-                (b.x.saturating_sub(side + gap), y),
-                (x, b.y.saturating_sub(side + gap)),
-                (x, bottom + gap),
-                (x, y),
-                (b.x, y),
-            ];
-            let button = candidates
-                .into_iter()
-                .map(|(x, y)| Bounds {
-                    x: x.clamp(area.x, area.x + area.width - side),
-                    y: y.clamp(area.y, area.y + area.height - side),
-                    width: side,
-                    height: side,
-                })
-                .min_by_key(|r| {
-                    (
-                        placed.iter().filter(|&&other| r.intersects(other)).count(),
-                        blocks.iter().any(|other| r.intersects(other.bounds)),
-                    )
-                })
-                .unwrap();
-            placed.push(button);
-        }
-        self.buttons = placed;
-    }
-
-    pub fn draw(
+    pub(crate) fn draw(
         &self,
         image: &RgbaImage,
         blocks: &[Block],
@@ -92,7 +36,7 @@ impl Layout {
         let mut paint = Paint::default();
         let mut anchor = None;
         for (i, block) in blocks.iter().enumerate() {
-            let b = block.bounds;
+            let b = block.bounds();
             let active = hover == Some(i);
             let width = if active { 3. } else { 1.5 };
             let stroke = ((width + 2.) * scale).min(b.width.min(b.height) as f32 * 0.8);
@@ -137,7 +81,7 @@ impl Layout {
         let preview_text = hover.and_then(|i| {
             let block = &blocks[i];
             let Some(range) = selection else {
-                return Some(block.text.as_str());
+                return Some(block.text());
             };
             paint.set_color_rgba8(45, 144, 255, 110);
             for b in block.highlights(range.clone()) {
@@ -156,6 +100,75 @@ impl Layout {
             }
         }
         pixels
+    }
+
+    pub(crate) fn hit(&self, point: Option<(f64, f64)>) -> Option<usize> {
+        let point = point?;
+        self.buttons
+            .iter()
+            .rposition(|button| button.contains(point))
+    }
+
+    pub(crate) fn position_notice(&mut self, block: &Block) {
+        self.notice = self.screen(block);
+    }
+
+    // A changed layout invalidates any button press still in progress.
+    pub(crate) fn update_buttons(&mut self, blocks: &[Block], scale: f32, resized: bool) -> bool {
+        if !resized && self.buttons.len() == blocks.len() {
+            return false;
+        }
+        self.place_buttons(blocks, scale);
+        true
+    }
+
+    // Rendering and input share the exact same boxes.
+    fn place_buttons(&mut self, blocks: &[Block], scale: f32) {
+        let gap = (2. * scale).ceil() as u32;
+        let mut placed = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let area = self.screen(block);
+            let side = ((22. * scale).round() as u32).clamp(1, area.width.min(area.height));
+            let b = block.bounds();
+            let right = b.x + b.width;
+            let bottom = b.y + b.height;
+            let y = b.y.saturating_sub(side.saturating_sub(b.height) / 2);
+            let x = right.saturating_sub(side);
+            let candidates = [
+                (right + gap, y),
+                (b.x.saturating_sub(side + gap), y),
+                (x, b.y.saturating_sub(side + gap)),
+                (x, bottom + gap),
+                (x, y),
+                (b.x, y),
+            ];
+            let button = candidates
+                .into_iter()
+                .map(|(x, y)| Bounds {
+                    x: x.clamp(area.x, area.x + area.width - side),
+                    y: y.clamp(area.y, area.y + area.height - side),
+                    width: side,
+                    height: side,
+                })
+                .min_by_key(|r| {
+                    (
+                        placed.iter().filter(|&&other| r.intersects(other)).count(),
+                        blocks.iter().any(|other| r.intersects(other.bounds())),
+                    )
+                })
+                .unwrap();
+            placed.push(button);
+        }
+        self.buttons = placed;
+    }
+
+    fn screen(&self, block: &Block) -> Bounds {
+        let b = block.bounds();
+        self.outputs
+            .iter()
+            .copied()
+            .find(|r| r.contains((b.x.into(), b.y.into())))
+            .unwrap_or(self.notice)
     }
 }
 
@@ -249,17 +262,17 @@ mod tests {
         let displays = [(-1280, 180, 1280, 720), (0, 0, 1920, 1080)];
         let size = (6400, 2160);
         let mut windows = Windows::default();
-        windows.outputs = Windows::monitors(&displays, size).unwrap();
+        windows.set_monitors(&displays, size);
         let rows = "level\tpage_num\tblock_num\n\
             5\t1\t1\t1\t1\t1\t2440\t500\t120\t36\t95\tABCDEF\n\
             5\t1\t2\t1\t1\t1\t2560\t500\t120\t36\t95\t827491";
-        let blocks = crate::ocr::parse(rows, size, &windows, 1).unwrap();
+        let blocks = crate::ocr::test_blocks(rows, size, &windows);
         assert_eq!(blocks.len(), 2);
-        let mut layout = Layout::new(size, &windows.outputs);
+        let mut layout = Layout::new(size, windows.outputs());
         layout.place_buttons(&blocks, 2_f32.sqrt());
         for (i, block) in blocks.iter().enumerate() {
             let r = layout.buttons[i];
-            let screen = windows.outputs[i];
+            let screen = windows.outputs()[i];
             assert!(r.x >= screen.x && r.x + r.width <= screen.x + screen.width);
             assert_eq!(
                 layout.hit(Some(((r.x + 2).into(), (r.y + 2).into()))),
@@ -273,15 +286,7 @@ mod tests {
 
     #[test]
     fn compact_controls_keep_their_hit_targets_on_scaled_outputs() {
-        let block = Block::new(
-            Bounds {
-                x: 100,
-                y: 100,
-                width: 200,
-                height: 60,
-            },
-            "Example",
-        );
+        let block = Block::for_test(100, 100, 200, 60, "Example");
         let mut layout = Layout::new((3840, 2160), &[]);
         for (scale, side) in [(1_f32, 22), (1.25, 25), (1.5, 27), (2., 31)] {
             layout.place_buttons(std::slice::from_ref(&block), scale.sqrt());
@@ -295,17 +300,7 @@ mod tests {
 
     #[test]
     fn scaled_buttons_avoid_adjacent_blocks_and_stay_on_screen() {
-        let blocks = [180, 260].map(|x| {
-            Block::new(
-                Bounds {
-                    x,
-                    y: 100,
-                    width: 60,
-                    height: 20,
-                },
-                "",
-            )
-        });
+        let blocks = [180, 260].map(|x| Block::for_test(x, 100, 60, 20, ""));
         let mut layout = Layout::new((320, 120), &[]);
         layout.place_buttons(&blocks, 2.);
         let buttons = layout.buttons;
@@ -314,7 +309,7 @@ mod tests {
         for b in buttons {
             assert_eq!(b.width, 44);
             assert!(b.x + b.width <= 320 && b.y + b.height <= 120);
-            assert!(blocks.iter().all(|block| !b.intersects(block.bounds)));
+            assert!(blocks.iter().all(|block| !b.intersects(block.bounds())));
         }
     }
 
@@ -334,7 +329,7 @@ mod tests {
                 .finish()
                 .unwrap();
             assert_eq!(blocks.len(), 1, "{blocks:?}");
-            assert_eq!(blocks[0].text, path);
+            assert_eq!(blocks[0].text(), path);
             image::imageops::invert(&mut image);
         }
     }
@@ -372,7 +367,7 @@ mod tests {
                 code.selected(code.caret((560., 64.))..code.caret((680., 64.))),
                 "827491",
                 "{}",
-                code.text
+                code.text()
             );
         }
         let blocks = Job::tesseract(image.clone(), windows)
@@ -387,10 +382,10 @@ mod tests {
         assert!(outlines != *image);
         assert!(hovered != outlines);
         assert_eq!(
-            blocks[0].text,
+            blocks[0].text(),
             "Your verification code is 827491\nExpires in ten minutes."
         );
-        assert_eq!(blocks[1].text, "Project meeting");
+        assert_eq!(blocks[1].text(), "Project meeting");
         let code = &blocks[0];
         let start = code.caret((560., 64.));
         assert_eq!(code.selected(start..code.caret((680., 64.))), "827491");

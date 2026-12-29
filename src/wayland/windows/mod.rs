@@ -10,7 +10,7 @@ use zbus::blocking::connection::Builder;
 type Size = (u32, u32);
 type Provider<'a> = &'a dyn Fn(Size) -> Option<Windows>;
 
-pub fn detect(size: Size, desktop: Option<Frame>) -> Windows {
+pub(super) fn detect(size: Size, desktop: Option<Frame>) -> Windows {
     first_match(
         size,
         &[

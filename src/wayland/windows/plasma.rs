@@ -15,7 +15,7 @@ struct Snapshot {
     windows: Vec<(Frame, bool)>,
 }
 
-pub fn query(size: Size, desktop: Frame) -> Option<Windows> {
+pub(super) fn query(size: Size, desktop: Frame) -> Option<Windows> {
     // Keep these short-lived protocol objects separate from the overlay queue.
     let conn = Connection::connect_to_env().ok()?;
     let (globals, mut queue) = registry_queue_init::<Snapshot>(&conn).ok()?;

@@ -4,7 +4,7 @@ use super::Result;
 use crate::{
     display::{Capture, Input, Overlay, Point, Update},
     wait::{Ready, Wait},
-    windows::{Frame, Rect, Windows, desktop},
+    windows::{Frame, Rect, desktop},
 };
 use image::{DynamicImage, GenericImageView, RgbaImage, imageops};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -25,34 +25,10 @@ use wayland_protocols::{
     xdg::xdg_output::zv1::client::{zxdg_output_manager_v1 as outputs, zxdg_output_v1 as output},
 };
 
-struct View {
-    surface: wl_surface::WlSurface,
-    viewport: Option<wp_viewport::WpViewport>,
-    split: bool,
-    source: Rect,
-    size: (u32, u32),
-    configured: bool,
-    drawn: Option<(u32, u32)>,
-}
-
-impl View {
-    fn point(&self, pos: (f64, f64)) -> (f64, f64) {
-        let size = self.drawn.unwrap_or(self.size);
-        if self.split {
-            project(pos, self.source, size)
-        } else {
-            map_pointer(Some(pos), (self.source.width, self.source.height), size)
-                .0
-                .unwrap()
-        }
-    }
-}
-
-fn project((x, y): (f64, f64), src: Rect, (w, h): (u32, u32)) -> (f64, f64) {
-    (
-        src.x as f64 + x * src.width as f64 / w as f64,
-        src.y as f64 + y * src.height as f64 / h as f64,
-    )
+struct Wayland {
+    queue: EventQueue<State>,
+    shm: wl_shm::WlShm,
+    state: State,
 }
 
 #[derive(Default)]
@@ -65,47 +41,14 @@ pub(super) struct State {
     input: Vec<Input>,
 }
 
-impl State {
-    fn motion(&mut self, x: f64, y: f64) {
-        let Some(i) = self.entered else { return };
-        let point = Some(self.views[i].point((x, y)));
-        if self.pointer != point {
-            self.input.push(Input::Motion);
-            self.pointer = point;
-        }
-    }
-
-    fn outputs(
-        &mut self,
-        globals: &GlobalList,
-        queue: &mut EventQueue<Self>,
-    ) -> Result<Vec<wl_output::WlOutput>> {
-        let qh = queue.handle();
-        let Ok(manager) = globals.bind::<outputs::ZxdgOutputManagerV1, _, _>(&qh, 1..=2, ()) else {
-            return Ok(Vec::new());
-        };
-        let names = globals.contents().with_list(|list| {
-            list.iter()
-                .filter(|g| g.interface == "wl_output")
-                .map(|g| g.name)
-                .collect::<Vec<_>>()
-        });
-        let mut screens = Vec::new();
-        for (i, name) in names.into_iter().enumerate() {
-            let screen = globals.registry().bind(name, 1, &qh, ());
-            manager.get_xdg_output(&screen, &qh, i);
-            screens.push(screen);
-            self.logical.push(Default::default());
-        }
-        queue.roundtrip(self)?;
-        Ok(screens)
-    }
-}
-
-struct Wayland {
-    queue: EventQueue<State>,
-    shm: wl_shm::WlShm,
-    state: State,
+struct View {
+    surface: wl_surface::WlSurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    split: bool,
+    source: Rect,
+    size: (u32, u32),
+    configured: bool,
+    drawn: Option<(u32, u32)>,
 }
 
 pub(super) fn open(
@@ -127,11 +70,11 @@ pub(super) fn open(
         .bind::<wp_viewporter::WpViewporter, _, _>(&qh, 1..=1, ())
         .ok();
     if outputs.len() > 1 {
-        windows.outputs = Windows::monitors(&state.logical, size).unwrap_or_default();
+        windows.set_monitors(&state.logical, size);
     }
     // Output boundaries are useful even if the display can only show a fitted image.
-    let split = !windows.outputs.is_empty() && viewporter.is_some();
-    let count = if split { windows.outputs.len() } else { 1 };
+    let split = !windows.outputs().is_empty() && viewporter.is_some();
+    let count = if split { windows.outputs().len() } else { 1 };
     for i in 0..count {
         let surface = compositor.create_surface(&qh, i);
         let window = shell.get_xdg_surface(&surface, &qh, i);
@@ -143,7 +86,7 @@ pub(super) fn open(
             .as_ref()
             .map(|v| v.get_viewport(&surface, &qh, ()));
         let source = if split {
-            windows.outputs[i]
+            windows.outputs()[i]
         } else {
             Rect::full(size)
         };
@@ -219,90 +162,6 @@ impl Overlay for Wayland {
         }
         Ok(ready)
     }
-}
-
-// On HiDPI screens, grow controls more slowly than the screenshot scale.
-// Pointer coordinates and OCR bounds always use the full resolution.
-fn ui_scale(scale: f32) -> f32 {
-    scale.min(scale.sqrt())
-}
-
-fn map_pointer(
-    pointer: Option<(f64, f64)>,
-    (iw, ih): (u32, u32),
-    (w, h): (u32, u32),
-) -> (Option<(f64, f64)>, f32) {
-    let ratio = (w as f64 / iw as f64).min(h as f64 / ih as f64);
-    let dw = (ratio * iw as f64).round().max(1.);
-    let dh = (ratio * ih as f64).round().max(1.);
-    let left = ((w as f64 - dw) / 2.).floor();
-    let top = ((h as f64 - dh) / 2.).floor();
-    let point = pointer.map(|(x, y)| ((x - left) * iw as f64 / dw, (y - top) * ih as f64 / dh));
-    (point, ratio.recip() as f32)
-}
-
-fn fit(image: DynamicImage, width: u32, height: u32, can_scale: bool) -> RgbaImage {
-    // Let the compositor scale the original pixels when the aspect ratios match.
-    let same_ratio = u64::from(image.width()) * u64::from(height)
-        == u64::from(image.height()) * u64::from(width);
-    if image.dimensions() == (width, height) || (can_scale && same_ratio) {
-        return image.into_rgba8();
-    }
-    let scaled = image.resize(width, height, imageops::FilterType::Triangle);
-    if scaled.dimensions() == (width, height) {
-        return scaled.into_rgba8();
-    }
-    let x = (width - scaled.width()) / 2;
-    let y = (height - scaled.height()) / 2;
-    let mut canvas = RgbaImage::new(width, height);
-    imageops::replace(&mut canvas, &scaled, x.into(), y.into());
-    canvas
-}
-
-fn xrgb(mut pixels: RgbaImage) -> Vec<u8> {
-    // XRGB8888 stores blue first on little-endian Linux.
-    pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
-    pixels.into_raw()
-}
-
-fn upload(
-    shm: &wl_shm::WlShm,
-    qh: &QueueHandle<State>,
-    pixels: RgbaImage,
-    views: &mut [View],
-) -> Result<()> {
-    let (w, h) = pixels.dimensions();
-    let len = i32::try_from(pixels.len())?;
-    let mut file = File::from(memfd_create("pixyank", MemfdFlags::CLOEXEC)?);
-    file.write_all(&xrgb(pixels))?;
-    let pool = shm.create_pool(file.as_fd(), len, qh, ());
-    // Each surface gets a separate wl_buffer and release event. All views
-    // share the same immutable pixels through the pool.
-    let split = views.len() > 1;
-    for view in views {
-        if let Some(viewport) = &view.viewport {
-            if split {
-                let r = view.source;
-                viewport.set_source(r.x.into(), r.y.into(), r.width.into(), r.height.into());
-            }
-            viewport.set_destination(view.size.0 as i32, view.size.1 as i32);
-        }
-        let buffer = pool.create_buffer(
-            0,
-            w as i32,
-            h as i32,
-            w as i32 * 4,
-            wl_shm::Format::Xrgb8888,
-            qh,
-            (),
-        );
-        view.surface.attach(Some(&buffer), 0, 0);
-        view.surface.damage(0, 0, i32::MAX, i32::MAX);
-        view.surface.commit();
-        view.drawn = Some(view.size);
-    }
-    pool.destroy();
-    Ok(())
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -428,26 +287,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     }
 }
 
-// Linux evdev key codes and standard XKB modifier masks.
-fn key_event(key: u32, modifiers: u32) -> Option<Input> {
-    const KEY_ESC: u32 = 1;
-    const SHIFT: u32 = 1;
-    const CTRL: u32 = 4;
-    const KEY_TAB: u32 = 15;
-    const KEY_ENTER: u32 = 28;
-    const KEY_KPENTER: u32 = 96;
-    const KEY_C: u32 = 46;
-    match key {
-        KEY_ESC => Some(Input::Escape),
-        KEY_TAB => Some(Input::Tab {
-            shift: modifiers & SHIFT != 0,
-        }),
-        KEY_ENTER | KEY_KPENTER => Some(Input::Enter),
-        KEY_C if modifiers & CTRL != 0 => Some(Input::CtrlC),
-        _ => None,
-    }
-}
-
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(
         state: &mut Self,
@@ -508,20 +347,6 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     }
 }
 
-delegate_noop!(State: ignore wl_compositor::WlCompositor);
-delegate_noop!(State: ignore wl_output::WlOutput);
-delegate_noop!(State: ignore outputs::ZxdgOutputManagerV1);
-impl Dispatch<wl_surface::WlSurface, usize> for State {
-    fn event(
-        _: &mut Self,
-        _: &wl_surface::WlSurface,
-        _: wl_surface::Event,
-        _: &usize,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
 impl Dispatch<output::ZxdgOutputV1, usize> for State {
     fn event(
         state: &mut Self,
@@ -539,14 +364,193 @@ impl Dispatch<output::ZxdgOutputV1, usize> for State {
         }
     }
 }
+
+impl Dispatch<wl_surface::WlSurface, usize> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        _: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_output::WlOutput);
+delegate_noop!(State: ignore outputs::ZxdgOutputManagerV1);
+
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
 
+impl State {
+    fn outputs(
+        &mut self,
+        globals: &GlobalList,
+        queue: &mut EventQueue<Self>,
+    ) -> Result<Vec<wl_output::WlOutput>> {
+        let qh = queue.handle();
+        let Ok(manager) = globals.bind::<outputs::ZxdgOutputManagerV1, _, _>(&qh, 1..=2, ()) else {
+            return Ok(Vec::new());
+        };
+        let names = globals.contents().with_list(|list| {
+            list.iter()
+                .filter(|g| g.interface == "wl_output")
+                .map(|g| g.name)
+                .collect::<Vec<_>>()
+        });
+        let mut screens = Vec::new();
+        for (i, name) in names.into_iter().enumerate() {
+            let screen = globals.registry().bind(name, 1, &qh, ());
+            manager.get_xdg_output(&screen, &qh, i);
+            screens.push(screen);
+            self.logical.push(Default::default());
+        }
+        queue.roundtrip(self)?;
+        Ok(screens)
+    }
+
+    fn motion(&mut self, x: f64, y: f64) {
+        let Some(i) = self.entered else { return };
+        let point = Some(self.views[i].point((x, y)));
+        if self.pointer != point {
+            self.input.push(Input::Motion);
+            self.pointer = point;
+        }
+    }
+}
+
+impl View {
+    fn point(&self, pos: (f64, f64)) -> (f64, f64) {
+        let size = self.drawn.unwrap_or(self.size);
+        if self.split {
+            project(pos, self.source, size)
+        } else {
+            map_pointer(Some(pos), (self.source.width, self.source.height), size)
+                .0
+                .unwrap()
+        }
+    }
+}
+
+fn fit(image: DynamicImage, width: u32, height: u32, can_scale: bool) -> RgbaImage {
+    // Let the compositor scale the original pixels when the aspect ratios match.
+    let same_ratio = u64::from(image.width()) * u64::from(height)
+        == u64::from(image.height()) * u64::from(width);
+    if image.dimensions() == (width, height) || (can_scale && same_ratio) {
+        return image.into_rgba8();
+    }
+    let scaled = image.resize(width, height, imageops::FilterType::Triangle);
+    if scaled.dimensions() == (width, height) {
+        return scaled.into_rgba8();
+    }
+    let x = (width - scaled.width()) / 2;
+    let y = (height - scaled.height()) / 2;
+    let mut canvas = RgbaImage::new(width, height);
+    imageops::replace(&mut canvas, &scaled, x.into(), y.into());
+    canvas
+}
+
+fn upload(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    pixels: RgbaImage,
+    views: &mut [View],
+) -> Result<()> {
+    let (w, h) = pixels.dimensions();
+    let len = i32::try_from(pixels.len())?;
+    let mut file = File::from(memfd_create("pixyank", MemfdFlags::CLOEXEC)?);
+    file.write_all(&xrgb(pixels))?;
+    let pool = shm.create_pool(file.as_fd(), len, qh, ());
+    // Each surface gets a separate wl_buffer and release event. All views
+    // share the same immutable pixels through the pool.
+    let split = views.len() > 1;
+    for view in views {
+        if let Some(viewport) = &view.viewport {
+            if split {
+                let r = view.source;
+                viewport.set_source(r.x.into(), r.y.into(), r.width.into(), r.height.into());
+            }
+            viewport.set_destination(view.size.0 as i32, view.size.1 as i32);
+        }
+        let buffer = pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            w as i32 * 4,
+            wl_shm::Format::Xrgb8888,
+            qh,
+            (),
+        );
+        view.surface.attach(Some(&buffer), 0, 0);
+        view.surface.damage(0, 0, i32::MAX, i32::MAX);
+        view.surface.commit();
+        view.drawn = Some(view.size);
+    }
+    pool.destroy();
+    Ok(())
+}
+
+fn xrgb(mut pixels: RgbaImage) -> Vec<u8> {
+    // XRGB8888 stores blue first on little-endian Linux.
+    pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
+    pixels.into_raw()
+}
+
+// Linux evdev key codes and standard XKB modifier masks.
+fn key_event(key: u32, modifiers: u32) -> Option<Input> {
+    const KEY_ESC: u32 = 1;
+    const SHIFT: u32 = 1;
+    const CTRL: u32 = 4;
+    const KEY_TAB: u32 = 15;
+    const KEY_ENTER: u32 = 28;
+    const KEY_KPENTER: u32 = 96;
+    const KEY_C: u32 = 46;
+    match key {
+        KEY_ESC => Some(Input::Escape),
+        KEY_TAB => Some(Input::Tab {
+            shift: modifiers & SHIFT != 0,
+        }),
+        KEY_ENTER | KEY_KPENTER => Some(Input::Enter),
+        KEY_C if modifiers & CTRL != 0 => Some(Input::CtrlC),
+        _ => None,
+    }
+}
+
+fn project((x, y): (f64, f64), src: Rect, (w, h): (u32, u32)) -> (f64, f64) {
+    (
+        src.x as f64 + x * src.width as f64 / w as f64,
+        src.y as f64 + y * src.height as f64 / h as f64,
+    )
+}
+
+// On HiDPI screens, grow controls more slowly than the screenshot scale.
+// Pointer coordinates and OCR bounds always use the full resolution.
+fn ui_scale(scale: f32) -> f32 {
+    scale.min(scale.sqrt())
+}
+
+fn map_pointer(
+    pointer: Option<(f64, f64)>,
+    (iw, ih): (u32, u32),
+    (w, h): (u32, u32),
+) -> (Option<(f64, f64)>, f32) {
+    let ratio = (w as f64 / iw as f64).min(h as f64 / ih as f64);
+    let dw = (ratio * iw as f64).round().max(1.);
+    let dh = (ratio * ih as f64).round().max(1.);
+    let left = ((w as f64 - dw) / 2.).floor();
+    let top = ((h as f64 - dh) / 2.).floor();
+    let point = pointer.map(|(x, y)| ((x - left) * iw as f64 / dw, (y - top) * ih as f64 / dh));
+    (point, ratio.recip() as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::Windows;
     use image::Rgba;
 
     #[test]
@@ -581,9 +585,9 @@ mod tests {
         // The capture uses one pixel density across the logical desktop.
         let displays = [(-1280, 180, 1280, 720), (0, 0, 1920, 1080)];
         let size = (6400, 2160);
-        let outputs = Windows::monitors(&displays, size).unwrap();
         let mut windows = Windows::default();
-        windows.outputs = outputs.clone();
+        windows.set_monitors(&displays, size);
+        let outputs = windows.outputs();
         assert_eq!(project((0., 0.), outputs[0], (1280, 720)), (0., 360.));
         assert_eq!(
             project((1280., 720.), outputs[0], (1280, 720)),
@@ -615,7 +619,9 @@ mod tests {
             [(0, 0, 100, 100), (100, 0, 100, 100)],
             [(0, 0, 100, 100), (100, 0, 0, 100)],
         ] {
-            assert!(Windows::monitors(&frames, (200, 200)).is_none());
+            let mut windows = Windows::default();
+            windows.set_monitors(&frames, (200, 200));
+            assert!(windows.outputs().is_empty());
         }
         let point = map_pointer(Some((99., 74.)), (200, 100), (100, 100)).0;
         assert_eq!(point, Some((198., 98.)));

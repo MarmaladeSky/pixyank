@@ -13,35 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Keep the file in place. Removing it could let two launches lock different
-// inodes. Closing the descriptor releases the lock, even after a crash.
-fn lock_in(dir: &Path) -> io::Result<Option<File>> {
-    let uid = rustix::process::getuid().as_raw();
-    let file = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(dir.join(format!("pixyank-{uid}.lock")))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e),
-    }
-}
-
-fn acquire() -> io::Result<Option<File>> {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
-        && dir.is_absolute()
-        && let Ok(lock) = lock_in(&dir)
-    {
-        return Ok(lock);
-    }
-    lock_in(&env::temp_dir())
-}
-
-pub fn freeze() -> Result<()> {
+pub(super) fn freeze() -> Result<()> {
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
     let present = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
 
@@ -114,6 +86,34 @@ fn interact(
     Ok(inspector.finish()?)
 }
 
+fn acquire() -> io::Result<Option<File>> {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && dir.is_absolute()
+        && let Ok(lock) = lock_in(&dir)
+    {
+        return Ok(lock);
+    }
+    lock_in(&env::temp_dir())
+}
+
+// Keep the file in place. Removing it could let two launches lock different
+// inodes. Closing the descriptor releases the lock, even after a crash.
+fn lock_in(dir: &Path) -> io::Result<Option<File>> {
+    let uid = rustix::process::getuid().as_raw();
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(dir.join(format!("pixyank-{uid}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
 // Both tools take ownership in a background process until the next copy.
 // Only the selected UTF-8 text crosses the pipe, never the screenshot.
 fn copy_x11(text: &str) -> std::io::Result<()> {
@@ -157,59 +157,6 @@ mod tests {
     use super::*;
     use crate::{display::Update, ocr, windows::Windows};
     use image::RgbaImage;
-
-    struct ScriptedOverlay<'a> {
-        batches: std::vec::IntoIter<Vec<Input>>,
-        frames: &'a mut usize,
-    }
-
-    impl Overlay for ScriptedOverlay<'_> {
-        fn events(&mut self) -> Result<Update> {
-            Ok(Update {
-                input: self.batches.next().expect("unexpected extra frame"),
-                pointer: None,
-                scale: 1.,
-                resized: false,
-                configured: true,
-            })
-        }
-
-        fn present(&mut self, frame: RgbaImage) -> Result<()> {
-            assert_eq!(frame.dimensions(), (400, 180));
-            *self.frames += 1;
-            Ok(())
-        }
-
-        fn wait(&mut self, wait: Wait<'_>) -> Result<Ready> {
-            assert!(matches!(wait, Wait::Until(_)), "expected copy confirmation");
-            Ok(Ready::Input)
-        }
-    }
-
-    fn replay_with_writer(events: Vec<Input>, copy: impl FnMut(&str) -> io::Result<()>) -> usize {
-        let rows = "level\tpage_num\tblock_num\n\
-            5\t1\t1\t1\t1\t1\t30\t40\t110\t20\t95\tCode 827491\n\
-            5\t1\t2\t1\t1\t1\t240\t40\t50\t20\t95\tOther";
-        let size = (400, 180);
-        let blocks = ocr::parse(rows, size, &Windows::default(), 1).unwrap();
-        let mut frames = 0;
-        let overlay = ScriptedOverlay {
-            batches: vec![vec![], events, vec![Input::CtrlC], vec![Input::Close]].into_iter(),
-            frames: &mut frames,
-        };
-        interact(Inspector::with_blocks(size, blocks), overlay, copy).unwrap();
-        frames
-    }
-
-    fn replay(events: Vec<Input>) -> Vec<String> {
-        let mut copies = Vec::new();
-        let frames = replay_with_writer(events, |text| {
-            copies.push(text.to_owned());
-            Ok(())
-        });
-        assert_eq!(frames, if copies.is_empty() { 1 } else { 2 });
-        copies
-    }
 
     #[test]
     fn session_routes_navigation_copy_and_dismissal() {
@@ -271,5 +218,58 @@ mod tests {
         let args = ["-c", script];
         publish("sh", &args, "  Prüfcode  123\n第二行\n").unwrap();
         assert!(publish("sh", &args, "other").is_err());
+    }
+
+    fn replay(events: Vec<Input>) -> Vec<String> {
+        let mut copies = Vec::new();
+        let frames = replay_with_writer(events, |text| {
+            copies.push(text.to_owned());
+            Ok(())
+        });
+        assert_eq!(frames, if copies.is_empty() { 1 } else { 2 });
+        copies
+    }
+
+    fn replay_with_writer(events: Vec<Input>, copy: impl FnMut(&str) -> io::Result<()>) -> usize {
+        let rows = "level\tpage_num\tblock_num\n\
+            5\t1\t1\t1\t1\t1\t30\t40\t110\t20\t95\tCode 827491\n\
+            5\t1\t2\t1\t1\t1\t240\t40\t50\t20\t95\tOther";
+        let size = (400, 180);
+        let blocks = ocr::test_blocks(rows, size, &Windows::default());
+        let mut frames = 0;
+        let overlay = ScriptedOverlay {
+            batches: vec![vec![], events, vec![Input::CtrlC], vec![Input::Close]].into_iter(),
+            frames: &mut frames,
+        };
+        interact(Inspector::with_blocks(size, blocks), overlay, copy).unwrap();
+        frames
+    }
+
+    struct ScriptedOverlay<'a> {
+        batches: std::vec::IntoIter<Vec<Input>>,
+        frames: &'a mut usize,
+    }
+
+    impl Overlay for ScriptedOverlay<'_> {
+        fn events(&mut self) -> Result<Update> {
+            Ok(Update {
+                input: self.batches.next().expect("unexpected extra frame"),
+                pointer: None,
+                scale: 1.,
+                resized: false,
+                configured: true,
+            })
+        }
+
+        fn present(&mut self, frame: RgbaImage) -> Result<()> {
+            assert_eq!(frame.dimensions(), (400, 180));
+            *self.frames += 1;
+            Ok(())
+        }
+
+        fn wait(&mut self, wait: Wait<'_>) -> Result<Ready> {
+            assert!(matches!(wait, Wait::Until(_)), "expected copy confirmation");
+            Ok(Ready::Input)
+        }
     }
 }

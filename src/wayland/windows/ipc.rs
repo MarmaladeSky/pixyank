@@ -12,29 +12,7 @@ use std::{
 
 const LIMIT: usize = 16 * 1024 * 1024;
 
-fn connect(path: &Path) -> Option<UnixStream> {
-    let socket = UnixStream::connect(path).ok()?;
-    let timeout = Some(Duration::from_millis(200));
-    socket.set_read_timeout(timeout).ok()?;
-    socket.set_write_timeout(timeout).ok()?;
-    Some(socket)
-}
-
-fn number(value: &Value) -> Option<i32> {
-    value.as_i64()?.try_into().ok()
-}
-
-fn rect(node: &Value) -> Option<Frame> {
-    let r = &node["rect"];
-    Some((
-        number(&r["x"])?,
-        number(&r["y"])?,
-        number(&r["width"])?,
-        number(&r["height"])?,
-    ))
-}
-
-pub fn sway(size: Size) -> Option<Windows> {
+pub(super) fn sway(size: Size) -> Option<Windows> {
     let mut socket = connect(Path::new(&env::var_os("SWAYSOCK")?))?;
     // i3 IPC: magic, empty payload and GET_TREE, in native byte order.
     let mut header = *b"i3-ipc\0\0\0\0\0\0\0\0";
@@ -52,6 +30,19 @@ pub fn sway(size: Size) -> Option<Windows> {
     sway_layout(&tree, size)
 }
 
+pub(super) fn hyprland(size: Size) -> Option<Windows> {
+    let path = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?)
+        .join("hypr")
+        .join(env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?)
+        .join(".socket.sock");
+    let query = |command: &[u8]| -> Option<Value> {
+        let mut socket = connect(&path)?;
+        socket.write_all(command).ok()?;
+        serde_json::from_reader(BufReader::new(socket.take(LIMIT as u64))).ok()
+    };
+    hypr_layout(&query(b"j/monitors")?, &query(b"j/clients")?, size)
+}
+
 fn sway_layout(tree: &Value, size: Size) -> Option<Windows> {
     let mut pending = vec![tree];
     let mut frames = Vec::new();
@@ -67,19 +58,6 @@ fn sway_layout(tree: &Value, size: Size) -> Option<Windows> {
         }
     }
     Windows::project(rect(tree)?, frames, size)
-}
-
-pub fn hyprland(size: Size) -> Option<Windows> {
-    let path = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?)
-        .join("hypr")
-        .join(env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?)
-        .join(".socket.sock");
-    let query = |command: &[u8]| -> Option<Value> {
-        let mut socket = connect(&path)?;
-        socket.write_all(command).ok()?;
-        serde_json::from_reader(BufReader::new(socket.take(LIMIT as u64))).ok()
-    };
-    hypr_layout(&query(b"j/monitors")?, &query(b"j/clients")?, size)
 }
 
 fn hypr_layout(monitors: &Value, clients: &Value, size: Size) -> Option<Windows> {
@@ -113,6 +91,16 @@ fn hypr_layout(monitors: &Value, clients: &Value, size: Size) -> Option<Windows>
     Windows::project(desktop, frames, size)
 }
 
+fn rect(node: &Value) -> Option<Frame> {
+    let r = &node["rect"];
+    Some((
+        number(&r["x"])?,
+        number(&r["y"])?,
+        number(&r["width"])?,
+        number(&r["height"])?,
+    ))
+}
+
 fn monitor_frame(monitor: &Value) -> Option<Frame> {
     let scale = monitor["scale"].as_f64()?;
     if !scale.is_finite() || scale <= 0. {
@@ -129,6 +117,18 @@ fn monitor_frame(monitor: &Value) -> Option<Frame> {
         (w as f64 / scale).round() as i32,
         (h as f64 / scale).round() as i32,
     ))
+}
+
+fn number(value: &Value) -> Option<i32> {
+    value.as_i64()?.try_into().ok()
+}
+
+fn connect(path: &Path) -> Option<UnixStream> {
+    let socket = UnixStream::connect(path).ok()?;
+    let timeout = Some(Duration::from_millis(200));
+    socket.set_read_timeout(timeout).ok()?;
+    socket.set_write_timeout(timeout).ok()?;
+    Some(socket)
 }
 
 #[cfg(test)]

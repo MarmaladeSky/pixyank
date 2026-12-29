@@ -2,12 +2,6 @@
 
 use std::process::Command;
 
-fn pixyank() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pixyank"));
-    cmd.env_clear();
-    cmd
-}
-
 #[test]
 fn help_works_without_a_display() {
     let short = pixyank().arg("-h").output().unwrap();
@@ -64,4 +58,10 @@ fn repeated_launch_skips_capture_until_the_session_ends() {
     assert!(duplicate.stderr.is_empty());
     assert!(!next.status.success());
     assert!(String::from_utf8_lossy(&next.stderr).contains("Wayland"));
+}
+
+fn pixyank() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pixyank"));
+    cmd.env_clear();
+    cmd
 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![deny(unreachable_pub)]
+
 mod display;
 mod inspect;
 mod ocr;

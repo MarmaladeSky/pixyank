@@ -19,7 +19,7 @@ use zbus::{
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
 
-pub fn screenshot(screencopy: bool) -> Result<Option<DynamicImage>> {
+pub(super) fn screenshot(screencopy: bool) -> Result<Option<DynamicImage>> {
     let direct = screencopy.then(|| {
         let grim = option_env!("PIXYANK_GRIM").unwrap_or("grim");
         capture_png(
@@ -130,10 +130,6 @@ mod tests {
     use std::os::fd::AsRawFd;
     use zbus::zvariant::Str;
 
-    fn with_uri(uri: &str) -> HashMap<String, OwnedValue> {
-        HashMap::from([("uri".into(), OwnedValue::from(Str::from(uri.to_owned())))])
-    }
-
     #[test]
     fn direct_capture_does_not_contact_the_portal() -> Result<()> {
         let mut file = File::from(memfd_create("test", MemfdFlags::CLOEXEC)?);
@@ -206,5 +202,9 @@ mod tests {
         image.write_to(&mut file, image::ImageFormat::Png)?;
         assert_eq!(decode(0, with_uri(&uri))?, Some(image));
         Ok(())
+    }
+
+    fn with_uri(uri: &str) -> HashMap<String, OwnedValue> {
+        HashMap::from([("uri".into(), OwnedValue::from(Str::from(uri.to_owned())))])
     }
 }
