@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use crate::windows::{Coverage, Rect, Windows};
 use std::{
     io::{Error, ErrorKind, Result},

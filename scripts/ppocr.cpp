@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Private helper. Read one native RGBA frame and emit TSV followed by Tesseract-style symbol boxes.
 #include <gpu.h>
 #include <net.h>

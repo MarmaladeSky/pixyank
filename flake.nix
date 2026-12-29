@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 {
   description = "pixyank — inspect text on X11 and Wayland desktops";
 
@@ -28,6 +30,7 @@
 
           helper = pkgs.stdenv.mkDerivation {
             name = "pixyank-ppocr";
+            meta.license = lib.licenses.gpl3Plus;
             dontUnpack = true;
             nativeBuildInputs = [ pkgs.makeWrapper ];
             buildInputs = with pkgs; [
@@ -51,6 +54,8 @@
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ pkgs.vulkan-loader ]}"
               install -Dm644 "$modelDir"/assets/PP_OCRv5_mobile_{det,rec}.ncnn.{param,bin} \
                 -t "$out/share/pixyank"
+              install -Dm644 ${./LICENSE} "$out/share/licenses/pixyank-ppocr/LICENSE"
+              install -Dm644 ${./licenses/ocr}/* -t "$out/share/licenses/pixyank-ppocr/ocr"
               runHook postInstall
             '';
           };
@@ -71,7 +76,8 @@
               fileset = lib.fileset.unions [
                 ./Cargo.toml
                 ./Cargo.lock
-                ./LICENSE-Hack.txt
+                ./LICENSE
+                ./licenses
                 ./gnome
                 ./src
                 ./tests
@@ -81,14 +87,23 @@
             env = tools;
             checkFlags = [ "--include-ignored" ];
             postInstall = ''
-              install -Dm644 gnome/{metadata.json,extension.js} -t "$out/share/gnome-shell/extensions/${extension}"
-              install -Dm644 LICENSE-Hack.txt "$out/share/licenses/pixyank/Hack.txt"
+              install -Dm644 gnome/{metadata.json,extension.js} LICENSE -t "$out/share/gnome-shell/extensions/${extension}"
+              install -Dm644 LICENSE licenses/Hack.txt -t "$out/share/licenses/pixyank"
+              install -Dm644 licenses/ocr/* -t "$out/share/licenses/pixyank/ocr"
             '';
 
             doInstallCheck = true;
             installCheckPhase = ''
               runHook preInstallCheck
               env -i "$out/bin/pixyank" --help | grep -q 'Usage: pixyank'
+              cmp LICENSE "$out/share/gnome-shell/extensions/${extension}/LICENSE"
+              cmp licenses/Hack.txt "$out/share/licenses/pixyank/Hack.txt"
+              for dir in "$out/share/licenses/pixyank" "${helper}/share/licenses/pixyank-ppocr"; do
+                cmp LICENSE "$dir/LICENSE"
+                for notice in licenses/ocr/*; do
+                  cmp "$notice" "$dir/ocr/$(basename "$notice")"
+                done
+              done
               for tool in "$PIXYANK_GRIM" "$PIXYANK_XCLIP" "$PIXYANK_WL_COPY" "$PIXYANK_NCNN" "$PIXYANK_TESSERACT"; do
                 test -x "$tool"
               done
@@ -96,6 +111,7 @@
             '';
             meta = {
               description = "Inspect text on X11 and Wayland desktops";
+              license = lib.licenses.gpl3Plus;
               mainProgram = manifest.name;
               platforms = systems;
             };

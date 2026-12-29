@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use super::{Frame, Size, Windows};
 use serde_json::Value;
 use std::{

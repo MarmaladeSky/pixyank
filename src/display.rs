@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Data exchanged with the desktop. All positions are in screenshot pixels.
 use crate::{
     wait::{Ready, Wait},

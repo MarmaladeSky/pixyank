@@ -1,2 +1,4 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 exec zig cc -target aarch64-linux-gnu "$@"

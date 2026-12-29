@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Desktop coordinates may be negative. OCR coordinates are always screenshot pixels.
 pub type Frame = (i32, i32, i32, i32);
 

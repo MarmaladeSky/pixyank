@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use super::Result;
 use image::DynamicImage;
 use rustix::fs::{MemfdFlags, memfd_create};

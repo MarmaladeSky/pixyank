@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 mod text;
 
 use crate::{ocr::Block, windows::Rect as Bounds};

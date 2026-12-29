@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use super::Result;
 use crate::{
     display::{Capture, Input, Overlay, Point, Update},

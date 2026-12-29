@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Wait for display input, optionally waking on a second descriptor or a timer.
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{

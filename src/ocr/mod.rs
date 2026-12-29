@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 mod document;
 pub use document::Block;
 #[cfg(test)]

@@ -85,7 +85,7 @@ run `gnome-extensions enable windows@pixyank.local`.
 ```sh
 dir="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/windows@pixyank.local"
 mkdir -p "$dir"
-cp gnome/metadata.json gnome/extension.js "$dir/"
+cp gnome/metadata.json gnome/extension.js LICENSE "$dir/"
 ```
 
 **Launch** with the shortcut on each backend using the two test blocks.

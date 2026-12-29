@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use super::{Frame, Size, Windows};
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
