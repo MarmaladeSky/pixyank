@@ -1,7 +1,7 @@
 use super::Result;
 use crate::{
-    inspect::{Inspector, Shortcut},
-    session::copy_wayland,
+    display::{Capture, Input, Overlay, Point, Update},
+    wait::{Ready, Wait},
     windows::{Frame, Rect, Windows, desktop},
 };
 use image::{DynamicImage, GenericImageView, RgbaImage, imageops};
@@ -22,12 +22,6 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
     xdg::xdg_output::zv1::client::{zxdg_output_manager_v1 as outputs, zxdg_output_v1 as output},
 };
-
-enum Input {
-    Primary(bool, Option<(f64, f64)>),
-    Motion,
-    Shortcut(Shortcut),
-}
 
 struct View {
     surface: wl_surface::WlSurface,
@@ -60,17 +54,16 @@ fn project((x, y): (f64, f64), src: Rect, (w, h): (u32, u32)) -> (f64, f64) {
 }
 
 #[derive(Default)]
-pub(super) struct Overlay {
+pub(super) struct State {
     logical: Vec<Frame>,
     views: Vec<View>,
     entered: Option<usize>,
-    dismissed: bool,
-    pointer: Option<(f64, f64)>,
+    pointer: Option<Point>,
     modifiers: u32,
     input: Vec<Input>,
 }
 
-impl Overlay {
+impl State {
     fn motion(&mut self, x: f64, y: f64) {
         let Some(i) = self.entered else { return };
         let point = Some(self.views[i].point((x, y)));
@@ -107,30 +100,37 @@ impl Overlay {
     }
 }
 
-pub fn show(
-    conn: &Connection,
+struct Wayland {
+    queue: EventQueue<State>,
+    shm: wl_shm::WlShm,
+    state: State,
+}
+
+pub(super) fn open(
     globals: GlobalList,
-    mut queue: EventQueue<Overlay>,
+    mut queue: EventQueue<State>,
     image: DynamicImage,
-) -> Result<()> {
+) -> Result<Capture<impl Overlay>> {
     let qh = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ())?;
     let shell: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=1, ())?;
 
-    let mut state = Overlay::default();
+    let mut state = State::default();
     let outputs = state.outputs(&globals, &mut queue)?;
     let size = image.dimensions();
     let mut windows = super::windows::detect(size, desktop(&state.logical));
     let viewporter = globals
         .bind::<wp_viewporter::WpViewporter, _, _>(&qh, 1..=1, ())
         .ok();
-    if outputs.len() > 1 && viewporter.is_some() {
+    if outputs.len() > 1 {
         windows.outputs = Windows::monitors(&state.logical, size).unwrap_or_default();
     }
-    let split = !windows.outputs.is_empty();
-    for i in 0..windows.outputs.len().max(1) {
+    // Output boundaries are useful even if the display can only show a fitted image.
+    let split = !windows.outputs.is_empty() && viewporter.is_some();
+    let count = if split { windows.outputs.len() } else { 1 };
+    for i in 0..count {
         let surface = compositor.create_surface(&qh, i);
         let window = shell.get_xdg_surface(&surface, &qh, i);
         let toplevel = window.get_toplevel(&qh, i);
@@ -140,7 +140,11 @@ pub fn show(
         let viewport = viewporter
             .as_ref()
             .map(|v| v.get_viewport(&surface, &qh, ()));
-        let source = windows.outputs.get(i).copied().unwrap_or(Rect::full(size));
+        let source = if split {
+            windows.outputs[i]
+        } else {
+            Rect::full(size)
+        };
         let initial = if split {
             let (_, _, w, h) = state.logical[i];
             (w as u32, h as u32)
@@ -158,51 +162,60 @@ pub fn show(
             drawn: None,
         });
     }
-    let mut inspector = Inspector::new(image.into_rgba8(), windows);
-    while !state.dismissed && state.views.iter().any(|v| !v.configured) {
-        queue.blocking_dispatch(&mut state)?;
-    }
-    loop {
-        queue.dispatch_pending(&mut state)?;
-        if state.dismissed || inspector.expired() {
-            return Ok(inspector.finish()?);
-        }
-        for input in state.input.drain(..) {
-            match input {
-                Input::Motion => inspector.pointer_moved(),
-                Input::Shortcut(key) => inspector.shortcut(key, copy_wayland),
-                Input::Primary(down, point) => {
-                    if inspector.primary(down, point, copy_wayland) {
-                        return Ok(inspector.finish()?);
-                    }
-                }
-            }
-        }
+    Ok(Capture {
+        image: image.into_rgba8(),
+        windows,
+        overlay: Wayland { queue, shm, state },
+    })
+}
 
-        let resized = state.views.iter().any(|v| v.drawn != Some(v.size));
+impl Overlay for Wayland {
+    fn events(&mut self) -> Result<Update> {
+        self.queue.dispatch_pending(&mut self.state)?;
+        let state = &mut self.state;
         let first = &state.views[0];
         let scale = map_pointer(None, (first.source.width, first.source.height), first.size).1;
-        if state.views.iter().all(|v| v.configured)
-            && let Some(frame) = inspector.redraw(state.pointer, ui_scale(scale), resized)
-        {
-            let pixels = if split {
-                frame
-            } else {
-                fit(
-                    DynamicImage::ImageRgba8(frame),
-                    first.size.0,
-                    first.size.1,
-                    first.viewport.is_some(),
-                )
-            };
-            upload(&shm, &qh, pixels, &mut state.views)?;
-        }
-        conn.flush()?;
-        if let Some(guard) = queue.prepare_read()
-            && inspector.wait(conn)?
-        {
+        Ok(Update {
+            input: std::mem::take(&mut state.input),
+            pointer: state.pointer,
+            scale: ui_scale(scale),
+            resized: state.views.iter().any(|v| v.drawn != Some(v.size)),
+            configured: state.views.iter().all(|v| v.configured),
+        })
+    }
+
+    fn present(&mut self, frame: RgbaImage) -> Result<()> {
+        let first = &self.state.views[0];
+        let pixels = if first.split {
+            frame
+        } else {
+            fit(
+                DynamicImage::ImageRgba8(frame),
+                first.size.0,
+                first.size.1,
+                first.viewport.is_some(),
+            )
+        };
+        upload(
+            &self.shm,
+            &self.queue.handle(),
+            pixels,
+            &mut self.state.views,
+        )?;
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    fn wait(&mut self, wait: Wait<'_>) -> Result<Ready> {
+        self.queue.flush()?;
+        let Some(guard) = self.queue.prepare_read() else {
+            return Ok(Ready::Input);
+        };
+        let ready = wait.poll(&self.queue)?;
+        if ready == Ready::Input {
             guard.read()?;
         }
+        Ok(ready)
     }
 }
 
@@ -252,7 +265,7 @@ fn xrgb(mut pixels: RgbaImage) -> Vec<u8> {
 
 fn upload(
     shm: &wl_shm::WlShm,
-    qh: &QueueHandle<Overlay>,
+    qh: &QueueHandle<State>,
     pixels: RgbaImage,
     views: &mut [View],
 ) -> Result<()> {
@@ -290,7 +303,7 @@ fn upload(
     Ok(())
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Overlay {
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
         _: &mut Self,
         _: &wl_registry::WlRegistry,
@@ -302,7 +315,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Overlay {
     }
 }
 
-impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Overlay {
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
     fn event(
         _: &mut Self,
         shell: &xdg_wm_base::XdgWmBase,
@@ -317,7 +330,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Overlay {
     }
 }
 
-impl Dispatch<xdg_toplevel::XdgToplevel, usize> for Overlay {
+impl Dispatch<xdg_toplevel::XdgToplevel, usize> for State {
     fn event(
         state: &mut Self,
         _: &xdg_toplevel::XdgToplevel,
@@ -334,13 +347,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for Overlay {
                     view.size = (width as u32, height as u32);
                 }
             }
-            xdg_toplevel::Event::Close => state.dismissed = true,
+            xdg_toplevel::Event::Close => state.input.push(Input::Close),
             _ => {}
         }
     }
 }
 
-impl Dispatch<xdg_surface::XdgSurface, usize> for Overlay {
+impl Dispatch<xdg_surface::XdgSurface, usize> for State {
     fn event(
         state: &mut Self,
         window: &xdg_surface::XdgSurface,
@@ -356,7 +369,7 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for Overlay {
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, ()> for Overlay {
+impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn event(
         _: &mut Self,
         seat: &wl_seat::WlSeat,
@@ -379,7 +392,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Overlay {
     }
 }
 
-impl Dispatch<wl_keyboard::WlKeyboard, ()> for Overlay {
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(
         state: &mut Self,
         _: &wl_keyboard::WlKeyboard,
@@ -389,7 +402,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Overlay {
         _: &QueueHandle<Self>,
     ) {
         use wl_keyboard::Event::*;
-        const KEY_ESC: u32 = 1;
         match event {
             Modifiers {
                 mods_depressed,
@@ -405,10 +417,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Overlay {
                 state: Value(wl_keyboard::KeyState::Pressed),
                 ..
             } => {
-                if key == KEY_ESC {
-                    state.dismissed = true;
-                } else if let Some(action) = shortcut(key, state.modifiers) {
-                    state.input.push(Input::Shortcut(action));
+                if let Some(input) = key_event(key, state.modifiers) {
+                    state.input.push(input);
                 }
             }
             _ => {}
@@ -417,7 +427,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Overlay {
 }
 
 // Linux evdev key codes and standard XKB modifier masks.
-fn shortcut(key: u32, modifiers: u32) -> Option<Shortcut> {
+fn key_event(key: u32, modifiers: u32) -> Option<Input> {
+    const KEY_ESC: u32 = 1;
     const SHIFT: u32 = 1;
     const CTRL: u32 = 4;
     const KEY_TAB: u32 = 15;
@@ -425,15 +436,17 @@ fn shortcut(key: u32, modifiers: u32) -> Option<Shortcut> {
     const KEY_KPENTER: u32 = 96;
     const KEY_C: u32 = 46;
     match key {
-        KEY_TAB if modifiers & SHIFT != 0 => Some(Shortcut::Previous),
-        KEY_TAB => Some(Shortcut::Next),
-        KEY_ENTER | KEY_KPENTER => Some(Shortcut::Copy),
-        KEY_C if modifiers & CTRL != 0 => Some(Shortcut::Copy),
+        KEY_ESC => Some(Input::Escape),
+        KEY_TAB => Some(Input::Tab {
+            shift: modifiers & SHIFT != 0,
+        }),
+        KEY_ENTER | KEY_KPENTER => Some(Input::Enter),
+        KEY_C if modifiers & CTRL != 0 => Some(Input::CtrlC),
         _ => None,
     }
 }
 
-impl Dispatch<wl_pointer::WlPointer, ()> for Overlay {
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(
         state: &mut Self,
         _: &wl_pointer::WlPointer,
@@ -466,21 +479,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Overlay {
                 button: 0x110,
                 state: Value(action),
                 ..
-            } => state.input.push(Input::Primary(
-                action == wl_pointer::ButtonState::Pressed,
-                state.pointer,
-            )),
+            } => state.input.push(Input::Primary {
+                down: action == wl_pointer::ButtonState::Pressed,
+                point: state.pointer,
+            }),
             Button {
                 button: 0x111..=0x112,
                 state: Value(wl_pointer::ButtonState::Released),
                 ..
-            } => state.dismissed = true,
+            } => state.input.push(Input::OtherButtonReleased),
             _ => {}
         }
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, ()> for Overlay {
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     fn event(
         _: &mut Self,
         buffer: &wl_buffer::WlBuffer,
@@ -493,10 +506,10 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Overlay {
     }
 }
 
-delegate_noop!(Overlay: ignore wl_compositor::WlCompositor);
-delegate_noop!(Overlay: ignore wl_output::WlOutput);
-delegate_noop!(Overlay: ignore outputs::ZxdgOutputManagerV1);
-impl Dispatch<wl_surface::WlSurface, usize> for Overlay {
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_output::WlOutput);
+delegate_noop!(State: ignore outputs::ZxdgOutputManagerV1);
+impl Dispatch<wl_surface::WlSurface, usize> for State {
     fn event(
         _: &mut Self,
         _: &wl_surface::WlSurface,
@@ -507,7 +520,7 @@ impl Dispatch<wl_surface::WlSurface, usize> for Overlay {
     ) {
     }
 }
-impl Dispatch<output::ZxdgOutputV1, usize> for Overlay {
+impl Dispatch<output::ZxdgOutputV1, usize> for State {
     fn event(
         state: &mut Self,
         _: &output::ZxdgOutputV1,
@@ -524,10 +537,10 @@ impl Dispatch<output::ZxdgOutputV1, usize> for Overlay {
         }
     }
 }
-delegate_noop!(Overlay: ignore wl_shm::WlShm);
-delegate_noop!(Overlay: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(Overlay: ignore wp_viewporter::WpViewporter);
-delegate_noop!(Overlay: ignore wp_viewport::WpViewport);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+delegate_noop!(State: ignore wp_viewport::WpViewport);
 
 #[cfg(test)]
 mod tests {
@@ -535,12 +548,13 @@ mod tests {
     use image::Rgba;
 
     #[test]
-    fn navigation_and_copy_shortcuts() {
-        assert_eq!(shortcut(15, 0), Some(Shortcut::Next));
-        assert_eq!(shortcut(15, 1), Some(Shortcut::Previous));
-        assert_eq!(shortcut(28, 0), Some(Shortcut::Copy));
-        assert_eq!(shortcut(46, 0), None);
-        assert_eq!(shortcut(46, 4), Some(Shortcut::Copy));
+    fn key_events() {
+        assert_eq!(key_event(1, 0), Some(Input::Escape));
+        assert_eq!(key_event(15, 0), Some(Input::Tab { shift: false }));
+        assert_eq!(key_event(15, 1), Some(Input::Tab { shift: true }));
+        assert_eq!(key_event(28, 0), Some(Input::Enter));
+        assert_eq!(key_event(46, 0), None);
+        assert_eq!(key_event(46, 4), Some(Input::CtrlC));
     }
 
     #[test]
@@ -559,7 +573,7 @@ mod tests {
 
     #[test]
     fn mixed_outputs_share_edges_and_map_both_drag_endpoints() {
-        use crate::{ocr, render, windows::Coverage};
+        use crate::windows::Coverage;
 
         // A 1280×720 panel at 100% beside a 3840×2160 panel at 200%.
         // The capture uses one pixel density across the logical desktop.
@@ -584,29 +598,11 @@ mod tests {
             Coverage::CrossesEdge
         );
 
-        let rows = "level\tpage_num\tblock_num\n\
-            5\t1\t1\t1\t1\t1\t2440\t500\t120\t36\t95\tABCDEF\n\
-            5\t1\t2\t1\t1\t1\t2560\t500\t120\t36\t95\t827491";
-        let blocks = ocr::parse(rows, size, &windows, 1).unwrap();
-        assert_eq!(blocks.len(), 2);
-        let mut layout = render::Layout::new(size, &outputs);
-        layout.place_buttons(&blocks, ui_scale(2.));
-        for i in 0..2 {
-            let r = layout.buttons[i];
-            let screen = outputs[i];
-            assert!(r.x >= screen.x && r.x + r.width <= screen.x + screen.width);
+        for (i, x, y, start, end) in [(0, 1220., 79., 2460., 2540.), (1, 0., 259., 2580., 2660.)] {
             let (_, _, w, h) = displays[i];
-            let map = |x, y| project((x, y), screen, (w as u32, h as u32));
-            let point = map(
-                (r.x - screen.x) as f64 / 2. + 1.,
-                (r.y - screen.y) as f64 / 2. + 1.,
-            );
-            assert_eq!(layout.hit(Some(point)), Some(i));
-            let (x, y) = if i == 0 { (1220., 79.) } else { (0., 259.) };
-            let block = &blocks[i];
-            let start = block.caret(map(x + 10., y));
-            let end = block.caret(map(x + 50., y));
-            assert_eq!(block.selected(start..end), ["BCDE", "2749"][i]);
+            let map = |x| project((x, y), outputs[i], (w as u32, h as u32));
+            assert_eq!(map(x + 10.), (start, 518.));
+            assert_eq!(map(x + 50.), (end, 518.));
         }
     }
 
@@ -624,39 +620,18 @@ mod tests {
     }
 
     #[test]
-    fn compact_controls_keep_their_hit_targets_on_scaled_outputs() {
-        use crate::{ocr::Block, render, windows::Rect};
-
-        let block = Block::new(
-            Rect {
-                x: 100,
-                y: 100,
-                width: 200,
-                height: 60,
-            },
-            "Example",
-        );
+    fn scaled_surfaces_map_back_to_full_resolution() {
         let image = (3840, 2160);
-        for (surface, side) in [
-            (image, 22),
-            ((3072, 1728), 25),
-            ((2560, 1440), 27),
-            ((1920, 1080), 31),
+        for (surface, scale) in [
+            (image, 1_f32),
+            ((3072, 1728), 1.25),
+            ((2560, 1440), 1.5),
+            ((1920, 1080), 2.),
         ] {
-            let (_, scale) = map_pointer(None, image, surface);
-            let mut layout = render::Layout::new(image, &[]);
-            layout.place_buttons(std::slice::from_ref(&block), ui_scale(scale));
-            let button = layout.buttons[0];
-            assert_eq!(button.width, side);
-            let point = |x: u32| {
-                let pos = (
-                    x as f64 / scale as f64,
-                    (button.y + 5) as f64 / scale as f64,
-                );
-                map_pointer(Some(pos), image, surface).0.unwrap()
-            };
-            assert!(button.contains(point(button.x + side - 1)));
-            assert!(!button.contains(point(button.x + side + 1)));
+            let position = (300. / scale as f64, 150. / scale as f64);
+            let (point, ratio) = map_pointer(Some(position), image, surface);
+            assert_eq!(point, Some((300., 150.)));
+            assert_eq!(ui_scale(ratio), scale.sqrt());
         }
     }
 

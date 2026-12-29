@@ -1,7 +1,9 @@
+mod display;
 mod inspect;
 mod ocr;
 mod render;
 mod session;
+mod wait;
 mod wayland;
 mod windows;
 mod x11;

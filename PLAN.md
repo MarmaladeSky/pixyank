@@ -122,9 +122,10 @@ with a floating window obscuring the middle of a line.
 **Check** that each successful copy shows one top-center “Copied to clipboard” message for 600–800 ms before dismissal. The message should omit the copied text. Cancellation and failed copies should never show success. Launch again during recognition and while selecting. Only one session should be visible.
 
 **Failure checks** — Run `cargo test --locked inspect::tests` to exercise failed
-copies and retries for the button, keyboard and drag paths. The tests supply
-a failing clipboard writer and verify that retrying copies the original text.
-Run `cargo test --locked session::tests` to check clipboard helper exit handling.
+copies and retries for the button, keyboard and drag paths. The tests report
+a failed copy to the inspector and verify the text in the next copy action.
+Run `cargo test --locked session::tests` to check clipboard helper exit handling
+and retry a failed drag copy with Ctrl+C.
 
 ## M8 — Validate scaling, multiple displays and responsiveness
 

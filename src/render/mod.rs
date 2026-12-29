@@ -242,6 +242,56 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn buttons_and_selections_stay_on_their_own_output() {
+        use crate::windows::Windows;
+        let displays = [(-1280, 180, 1280, 720), (0, 0, 1920, 1080)];
+        let size = (6400, 2160);
+        let mut windows = Windows::default();
+        windows.outputs = Windows::monitors(&displays, size).unwrap();
+        let rows = "level\tpage_num\tblock_num\n\
+            5\t1\t1\t1\t1\t1\t2440\t500\t120\t36\t95\tABCDEF\n\
+            5\t1\t2\t1\t1\t1\t2560\t500\t120\t36\t95\t827491";
+        let blocks = crate::ocr::parse(rows, size, &windows, 1).unwrap();
+        assert_eq!(blocks.len(), 2);
+        let mut layout = Layout::new(size, &windows.outputs);
+        layout.place_buttons(&blocks, 2_f32.sqrt());
+        for (i, block) in blocks.iter().enumerate() {
+            let r = layout.buttons[i];
+            let screen = windows.outputs[i];
+            assert!(r.x >= screen.x && r.x + r.width <= screen.x + screen.width);
+            assert_eq!(
+                layout.hit(Some(((r.x + 2).into(), (r.y + 2).into()))),
+                Some(i)
+            );
+            let x = [2460., 2580.][i];
+            let range = block.caret((x, 518.))..block.caret((x + 80., 518.));
+            assert_eq!(block.selected(range), ["BCDE", "2749"][i]);
+        }
+    }
+
+    #[test]
+    fn compact_controls_keep_their_hit_targets_on_scaled_outputs() {
+        let block = Block::new(
+            Bounds {
+                x: 100,
+                y: 100,
+                width: 200,
+                height: 60,
+            },
+            "Example",
+        );
+        let mut layout = Layout::new((3840, 2160), &[]);
+        for (scale, side) in [(1_f32, 22), (1.25, 25), (1.5, 27), (2., 31)] {
+            layout.place_buttons(std::slice::from_ref(&block), scale.sqrt());
+            let button = layout.buttons[0];
+            assert_eq!(button.width, side);
+            let point = |dx: u32| Some(((button.x + dx).into(), (button.y + 5).into()));
+            assert_eq!(layout.hit(point(side - 1)), Some(0));
+            assert_eq!(layout.hit(point(side)), None);
+        }
+    }
+
+    #[test]
     fn scaled_buttons_avoid_adjacent_blocks_and_stay_on_screen() {
         let blocks = [180, 260].map(|x| {
             Block::new(

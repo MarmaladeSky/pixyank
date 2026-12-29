@@ -1,15 +1,15 @@
 use crate::{
-    inspect::{Inspector, Shortcut},
-    session::copy_x11,
+    display::{Capture, Input, Overlay, Point, Result, Update},
+    wait::{Ready, Wait},
     windows::Windows,
 };
 use image::{Rgba, RgbaImage};
-use std::error::Error;
 use x11rb::image::{BitsPerPixel, ColorComponent, Image, ImageOrder, PixelLayout};
 use x11rb::{
     CURRENT_TIME,
     connection::Connection,
     protocol::{Event, xproto::*},
+    rust_connection::RustConnection,
 };
 
 const ESCAPE: Keysym = 0xff1b;
@@ -18,21 +18,33 @@ const ISO_LEFT_TAB: Keysym = 0xfe20;
 const RETURN: Keysym = 0xff0d;
 const KP_ENTER: Keysym = 0xff8d;
 
-fn shortcut(symbol: Keysym, state: KeyButMask) -> Option<Shortcut> {
+fn key(symbol: Keysym, state: KeyButMask) -> Option<Input> {
     match symbol {
-        TAB if state.contains(KeyButMask::SHIFT) => Some(Shortcut::Previous),
-        ISO_LEFT_TAB => Some(Shortcut::Previous),
-        TAB => Some(Shortcut::Next),
-        RETURN | KP_ENTER => Some(Shortcut::Copy),
-        0x63 | 0x43 if state.contains(KeyButMask::CONTROL) => Some(Shortcut::Copy),
+        ESCAPE => Some(Input::Escape),
+        TAB | ISO_LEFT_TAB => Some(Input::Tab {
+            shift: symbol == ISO_LEFT_TAB || state.contains(KeyButMask::SHIFT),
+        }),
+        RETURN | KP_ENTER => Some(Input::Enter),
+        0x63 | 0x43 if state.contains(KeyButMask::CONTROL) => Some(Input::CtrlC),
         _ => None,
     }
 }
 
-pub fn freeze() -> Result<(), Box<dyn Error>> {
+struct X11 {
+    conn: RustConnection,
+    overlay: Window,
+    previous: GetInputFocusReply,
+    frame: Pixmap,
+    gc: Gcontext,
+    native: Image<'static>,
+    layout: PixelLayout,
+    pointer: Option<Point>,
+}
+
+pub fn capture() -> Result<Capture<impl Overlay>> {
     let (conn, screen) = x11rb::connect(None)?;
     let screen = &conn.setup().roots[screen];
-    let (frame, gc) = capture(&conn, screen)?;
+    let (frame, gc) = root_pixmap(&conn, screen)?;
     let mut windows = windows(&conn, screen)?;
     windows.outputs = monitors(&conn, screen).unwrap_or_default();
     let previous = conn.get_input_focus()?.reply()?;
@@ -75,7 +87,7 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
         .find(|v| v.visual_id == screen.root_visual)
         .ok_or("Missing X11 root visual")?;
     let layout = PixelLayout::from_visual_type(*visual)?;
-    let (mut native, _) = Image::get(
+    let (native, _) = Image::get(
         &conn,
         frame,
         0,
@@ -83,62 +95,108 @@ pub fn freeze() -> Result<(), Box<dyn Error>> {
         screen.width_in_pixels,
         screen.height_in_pixels,
     )?;
-    let mut inspector = Inspector::new(decode(&native, layout), windows);
-    let mut pointer = None;
-    while !inspector.expired() {
-        let Some(event) = conn.poll_for_event()? else {
-            if let Some(pixels) = inspector.redraw(pointer, 1., false) {
-                encode(&pixels, &mut native, layout);
-                native.put(&conn, frame, gc, 0, 0)?;
-                conn.change_window_attributes(
-                    overlay,
-                    &ChangeWindowAttributesAux::new().background_pixmap(frame),
-                )?;
-                conn.clear_area(false, overlay, 0, 0, 0, 0)?;
-                conn.flush()?;
-                continue;
-            }
-            inspector.wait(conn.stream())?;
-            continue;
-        };
-        match event {
-            Event::EnterNotify(e) => pointer = Some((e.event_x.into(), e.event_y.into())),
-            Event::MotionNotify(e) => {
-                inspector.pointer_moved();
-                pointer = Some((e.event_x.into(), e.event_y.into()));
-            }
-            Event::ButtonPress(e) | Event::ButtonRelease(e) if e.detail == 1 => {
-                pointer = Some((e.event_x.into(), e.event_y.into()));
-                let down = e.response_type & 0x7f == BUTTON_PRESS_EVENT;
-                if inspector.primary(down, pointer, copy_x11) {
-                    break;
-                }
-            }
-            Event::ButtonRelease(e) if matches!(e.detail, 2 | 3) => break,
-            Event::KeyPress(key) => {
-                let mapping = conn.get_keyboard_mapping(key.detail, 1)?.reply()?;
-                let Some(&symbol) = mapping.keysyms.first() else {
+    Ok(Capture {
+        image: decode(&native, layout),
+        windows,
+        overlay: X11 {
+            conn,
+            overlay,
+            previous,
+            frame,
+            gc,
+            native,
+            layout,
+            pointer: None,
+        },
+    })
+}
+
+impl Overlay for X11 {
+    fn events(&mut self) -> Result<Update> {
+        let mut input = Vec::new();
+        while let Some(event) = self.conn.poll_for_event()? {
+            let action = match event {
+                Event::EnterNotify(e) => {
+                    self.pointer = Some((e.event_x.into(), e.event_y.into()));
                     continue;
-                };
-                if symbol == ESCAPE {
-                    break;
                 }
-                if let Some(key) = shortcut(symbol, key.state) {
-                    inspector.shortcut(key, copy_x11);
+                Event::MotionNotify(e) => {
+                    self.pointer = Some((e.event_x.into(), e.event_y.into()));
+                    Input::Motion
                 }
-            }
-            Event::FocusOut(event) if event.mode == NotifyMode::NORMAL => return Ok(()),
-            Event::UnmapNotify(_) | Event::DestroyNotify(_) => return Ok(()),
-            _ => {}
+                Event::ButtonPress(e) | Event::ButtonRelease(e) if e.detail == 1 => {
+                    self.pointer = Some((e.event_x.into(), e.event_y.into()));
+                    Input::Primary {
+                        down: e.response_type & 0x7f == BUTTON_PRESS_EVENT,
+                        point: self.pointer,
+                    }
+                }
+                Event::ButtonRelease(e) if matches!(e.detail, 2 | 3) => Input::OtherButtonReleased,
+                Event::KeyPress(e) => {
+                    let mapping = self.conn.get_keyboard_mapping(e.detail, 1)?.reply()?;
+                    let Some(action) = mapping
+                        .keysyms
+                        .first()
+                        .and_then(|&symbol| key(symbol, e.state))
+                    else {
+                        continue;
+                    };
+                    action
+                }
+                // Mapping over a focused root can queue FocusOut followed by FocusIn.
+                Event::FocusOut(e)
+                    if e.mode == NotifyMode::NORMAL
+                        && self.conn.get_input_focus()?.reply()?.focus != self.overlay =>
+                {
+                    Input::Close
+                }
+                Event::UnmapNotify(_) | Event::DestroyNotify(_) => Input::Close,
+                _ => continue,
+            };
+            input.push(action);
         }
+        Ok(Update {
+            input,
+            pointer: self.pointer,
+            scale: 1.,
+            resized: false,
+            configured: true,
+        })
     }
 
-    if conn.get_input_focus()?.reply()?.focus == overlay {
-        conn.set_input_focus(previous.revert_to, previous.focus, CURRENT_TIME)?
-            .check()?;
+    fn present(&mut self, pixels: RgbaImage) -> Result<()> {
+        encode(&pixels, &mut self.native, self.layout);
+        self.native.put(&self.conn, self.frame, self.gc, 0, 0)?;
+        self.conn.change_window_attributes(
+            self.overlay,
+            &ChangeWindowAttributesAux::new().background_pixmap(self.frame),
+        )?;
+        self.conn.clear_area(false, self.overlay, 0, 0, 0, 0)?;
+        self.conn.flush()?;
+        Ok(())
     }
-    // Closing the connection destroys the overlay and releases its pixmap.
-    Ok(inspector.finish()?)
+
+    fn wait(&mut self, wait: Wait<'_>) -> Result<Ready> {
+        Ok(wait.poll(self.conn.stream())?)
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        // Never steal focus from a window the user switched to.
+        if let Ok(cookie) = self.conn.get_input_focus()
+            && let Ok(current) = cookie.reply()
+            && current.focus == self.overlay
+            && let Ok(restore) = self.conn.set_input_focus(
+                self.previous.revert_to,
+                self.previous.focus,
+                CURRENT_TIME,
+            )
+        {
+            let _ = restore.check();
+        }
+        // Closing the connection also destroys the overlay and pixmap.
+    }
 }
 
 // X11 input and the root pixmap already share pixel coordinates.
@@ -166,7 +224,7 @@ fn monitors(conn: &impl Connection, screen: &Screen) -> Option<Vec<crate::window
 
 // Query root children before mapping our own overlay. Reparenting window
 // managers place the frame here, so geometry is already relative to the root.
-fn windows(conn: &impl Connection, screen: &Screen) -> Result<Windows, Box<dyn Error>> {
+fn windows(conn: &impl Connection, screen: &Screen) -> Result<Windows> {
     let children = conn.query_tree(screen.root)?.reply()?.children;
     let mut requests = Vec::with_capacity(children.len());
     for id in children.into_iter().rev() {
@@ -195,7 +253,7 @@ fn windows(conn: &impl Connection, screen: &Screen) -> Result<Windows, Box<dyn E
     )
 }
 
-fn capture(conn: &impl Connection, screen: &Screen) -> Result<(Pixmap, Gcontext), Box<dyn Error>> {
+fn root_pixmap(conn: &impl Connection, screen: &Screen) -> Result<(Pixmap, Gcontext)> {
     let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
     let frame = conn.generate_id()?;
     let gc = conn.generate_id()?;
@@ -255,14 +313,18 @@ mod tests {
     use x11rb::image::{BitsPerPixel, ColorComponent, ImageOrder, ScanlinePad};
 
     #[test]
-    fn navigation_and_copy_shortcuts() {
+    fn key_events() {
         let plain = KeyButMask::default();
-        assert_eq!(shortcut(TAB, plain), Some(Shortcut::Next));
-        assert_eq!(shortcut(TAB, KeyButMask::SHIFT), Some(Shortcut::Previous));
-        assert_eq!(shortcut(ISO_LEFT_TAB, plain), Some(Shortcut::Previous));
-        assert_eq!(shortcut(RETURN, plain), Some(Shortcut::Copy));
-        assert_eq!(shortcut(0x63, plain), None);
-        assert_eq!(shortcut(0x63, KeyButMask::CONTROL), Some(Shortcut::Copy));
+        assert_eq!(key(ESCAPE, plain), Some(Input::Escape));
+        assert_eq!(key(TAB, plain), Some(Input::Tab { shift: false }));
+        assert_eq!(
+            key(TAB, KeyButMask::SHIFT),
+            Some(Input::Tab { shift: true })
+        );
+        assert_eq!(key(ISO_LEFT_TAB, plain), Some(Input::Tab { shift: true }));
+        assert_eq!(key(RETURN, plain), Some(Input::Enter));
+        assert_eq!(key(0x63, plain), None);
+        assert_eq!(key(0x63, KeyButMask::CONTROL), Some(Input::CtrlC));
     }
 
     #[test]

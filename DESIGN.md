@@ -84,10 +84,11 @@ permanently running capture service are outside the initial scope.
 
 ## Capture and display
 
-For the shared backend, expose an asynchronous `CaptureBackend` interface that
-reports capabilities and returns a `Screenshot` with available display mapping information. Select the
-backend from the desktop session. A Wayland session may expose `DISPLAY` through
-XWayland, so that variable alone cannot identify native X11.
+The session selects the backend and calls `x11::capture()` or
+`wayland::capture()`. A Wayland desktop may expose `DISPLAY` through XWayland,
+so use the desktop session type first. Capture returns the image, window and
+monitor geometry, and an overlay handle. Wayland can also return `None` when
+the user cancels the portal prompt.
 
 ### X11
 
@@ -136,7 +137,9 @@ Map pointer events from the configured surface size back into that crop.
 
 If the output layout is missing, overlapping or incompatible with the image,
 or viewport cropping is unavailable, fit the complete image into one surface.
-Account for letterboxing when mapping input. The compositor controls actual
+Account for letterboxing when mapping input. Keep valid monitor boundaries
+for text grouping even when viewport cropping is unavailable.
+The compositor controls actual
 fullscreen placement. Verify placement and focus on real desktops.
 
 ## Recognition and selection
@@ -209,49 +212,31 @@ that straddle one.
 
 ## Program structure
 
-M1 keeps startup and argument handling in `src/main.rs` and the X11 session
-in `src/x11.rs`. Introduce the following modules within the same Cargo package
-as each feature is built.
+Both backends implement the `Overlay` interface from `src/display.rs`. The
+session calls `events` to collect input and display state, `present` to show a
+rendered frame, and `wait` to sleep until input, a signal, or a deadline.
+Each backend owns its native resources and releases them when the handle drops.
 
-```text
-src/
-├── main.rs                Entry point and exit codes
-├── cli.rs                 Argument parsing and help
-├── app.rs                 GTK activation and application lifetime
-├── session.rs             Capture lifecycle and state transitions
-├── error.rs               Typed errors
-├── capture/
-│   ├── mod.rs             CaptureBackend and backend selection
-│   ├── x11.rs             X11 capture
-│   └── wayland.rs         Portal capture
-├── ocr/
-│   ├── mod.rs             OcrEngine and worker coordination
-│   ├── tesseract.rs       Tesseract adapter
-│   └── preprocess.rs      Optional image preparation
-├── model/
-│   ├── mod.rs
-│   ├── geometry.rs        Bounds and display mapping
-│   ├── screenshot.rs      Pixel storage and metadata
-│   └── document.rs        Recognized text hierarchy
-├── interaction/
-│   ├── mod.rs
-│   ├── selection.rs       Ranges and text extraction
-│   ├── navigation.rs      Focus and reading order
-│   └── hit_test.rs        Pointer-to-text mapping
-├── ui/
-│   ├── mod.rs
-│   ├── window.rs          Fullscreen window and input events
-│   ├── overlay.rs         Block controls and previews
-│   ├── renderer.rs        Screenshot and highlights
-│   └── notification.rs    Timed confirmation
-└── clipboard.rs           Ownership and persistence
-tests/
-└── fixtures/              Synthetic screenshots and expected results
-```
+| Module | Responsibility |
+| --- | --- |
+| `main.rs` | Arguments, help, and exit status |
+| `session.rs` | Launch lock, backend selection, shared event loop, shortcut policy, and clipboard publication |
+| `display.rs` | Capture results, input events in screenshot coordinates, and the overlay interface |
+| `wait.rs` | Polling a display descriptor with an optional signal descriptor or deadline |
+| `x11.rs`, `wayland/` | Desktop capture, native input translation, presentation, and cleanup |
+| `windows.rs` | Shared window and monitor geometry |
+| `inspect.rs` | Recognition state, focus, selection, redraws, and notices |
+| `ocr/`, `render/` | Text recognition, document layout, and drawing |
 
-The application owns the session and coordinates capture, OCR, interaction, UI
-and clipboard services. Keep the model and interaction logic independent of GTK,
-Tesseract and platform APIs so they can be tested without a display.
+The backends have no dependency on the session, inspector, OCR, renderer,
+or clipboard helpers. A scripted overlay can exercise the session loop
+without a running desktop.
+
+`Inspector::primary` and `Inspector::shortcut` return an `Action`. The session
+continues on `None`, exits on `Dismiss`, and publishes the borrowed text on
+`Copy`. It passes the result to `Inspector::copy_finished` before processing
+the next input event. The inspector keeps the target block and selection so
+it can place the confirmation or offer a retry.
 
 ## State and resource lifetime
 
@@ -271,7 +256,7 @@ Idle → Capturing → Recognizing → Interactive ⇄ Selecting
   available and fall back to the temporary directory. A repeated launch exits
   successfully without capturing or interrupting the current session. The OS
   releases the lock when the session ends, even if a clipboard helper lives on.
-- The X11 and Wayland loops poll for display events, OCR completion and notice
+- The shared session loop waits for display events, OCR completion and notice
   deadlines. Cancellation drops the OCR job. Empty results and recognition
   errors show brief notices.
 - On clipboard success, clear the controls and render only the frozen image
