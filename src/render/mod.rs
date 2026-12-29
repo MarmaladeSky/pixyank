@@ -6,6 +6,8 @@ use crate::{ocr::Block, windows::Rect as Bounds};
 use image::RgbaImage;
 use tiny_skia::{Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
 
+const INK: [u8; 3] = [12, 24, 40];
+
 pub(crate) struct Layout {
     outputs: Vec<Bounds>,
     buttons: Vec<Bounds>,
@@ -51,17 +53,8 @@ impl Layout {
             if active {
                 anchor = Some(rect);
             }
-            for (weight, [r, g, b]) in [
-                (stroke, [12, 24, 40]),
-                (
-                    (width * scale).min(stroke),
-                    if active {
-                        [255, 202, 74]
-                    } else {
-                        [54, 222, 231]
-                    },
-                ),
-            ] {
+            let strokes = [(stroke, INK), ((width * scale).min(stroke), accent(active))];
+            for (weight, [r, g, b]) in strokes {
                 paint.set_color_rgba8(r, g, b, 255);
                 canvas.stroke_path(
                     &path,
@@ -188,17 +181,20 @@ fn copy_icon(canvas: &mut PixmapMut, button: Bounds, active: bool) {
         paint.set_color_rgba8(r, g, b, 255);
         canvas.fill_rect(square(offset, side), &paint, Transform::identity(), None);
     };
-    let ink = [12, 24, 40];
-    let accent = if active {
+    let accent = accent(active);
+    fill(0., 22., accent);
+    fill(1., 20., INK);
+    for offset in [4., 8.] {
+        fill(offset, 10., accent);
+        fill(offset + 1.5, 7., INK);
+    }
+}
+
+fn accent(active: bool) -> [u8; 3] {
+    if active {
         [255, 202, 74]
     } else {
         [54, 222, 231]
-    };
-    fill(0., 22., accent);
-    fill(1., 20., ink);
-    for offset in [4., 8.] {
-        fill(offset, 10., accent);
-        fill(offset + 1.5, 7., ink);
     }
 }
 

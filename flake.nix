@@ -100,9 +100,7 @@
               cmp licenses/Hack.txt "$out/share/licenses/pixyank/Hack.txt"
               for dir in "$out/share/licenses/pixyank" "${helper}/share/licenses/pixyank-ppocr"; do
                 cmp LICENSE "$dir/LICENSE"
-                for notice in licenses/ocr/*; do
-                  cmp "$notice" "$dir/ocr/$(basename "$notice")"
-                done
+                diff -r licenses/ocr "$dir/ocr"
               done
               for tool in "$PIXYANK_GRIM" "$PIXYANK_XCLIP" "$PIXYANK_WL_COPY" "$PIXYANK_NCNN" "$PIXYANK_TESSERACT"; do
                 test -x "$tool"

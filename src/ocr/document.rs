@@ -48,41 +48,35 @@ pub(super) fn parse(
             }
             break;
         }
-        let fields: [&str; 12] = row
+        let [level, page, block, para, line, word, x, y, w, h, _, text]: [&str; 12] = row
             .splitn(12, '\t')
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| invalid())?;
-        let [level, page, block, para, line, word, x, y, w, h, _, text] = fields;
         if level != "5" || text.trim().is_empty() {
             continue;
         }
         let number = |field: &str| field.parse::<u32>().map_err(|_| invalid());
-        let bounds = Rect {
-            x: number(x)?,
-            y: number(y)?,
-            width: number(w)?,
-            height: number(h)?,
-        };
-        if bounds.width == 0
-            || bounds.height == 0
-            || bounds.width > (width * scale).saturating_sub(bounds.x)
-            || bounds.height > (height * scale).saturating_sub(bounds.y)
+        let (x, y) = (number(x)?, number(y)?);
+        let (w, h) = (number(w)?, number(h)?);
+        if w == 0
+            || h == 0
+            || w > (width * scale).saturating_sub(x)
+            || h > (height * scale).saturating_sub(y)
         {
             return Err(invalid());
         }
 
         // Round the leading edges down and trailing edges up in screenshot pixels.
         let bounds = Rect {
-            x: bounds.x / scale,
-            y: bounds.y / scale,
-            width: (bounds.x + bounds.width).div_ceil(scale) - bounds.x / scale,
-            height: (bounds.y + bounds.height).div_ceil(scale) - bounds.y / scale,
+            x: x / scale,
+            y: y / scale,
+            width: (x + w).div_ceil(scale) - x / scale,
+            height: (y + h).div_ceil(scale) - y / scale,
         };
+        // Consume the matching symbol boxes even if the token crosses a window edge.
         let token = token(bounds, text, &mut boxes, scale);
-        let coverage = windows.coverage(bounds);
-        if coverage == Coverage::CrossesEdge {
-            // A single OCR token spanning windows cannot be safely split from TSV.
+        if windows.coverage(bounds) == Coverage::CrossesEdge {
             continue;
         }
         let id = (page, block, para, line);
@@ -392,7 +386,8 @@ mod tests {
     #[test]
     fn scaled_boxes_keep_multi_codepoint_symbols_intact() {
         let rows = format!(
-            "{HEADER}5\t1\t1\t1\t1\t1\t20\t20\t80\t40\t95\tWe\u{301}i\nW 20 20 66 60 0\ne\u{301} 66 20 90 60 0\ni 90 20 100 60 0"
+            "{HEADER}5\t1\t1\t1\t1\t1\t20\t20\t80\t40\t95\tWe\u{301}i\n\
+             W 20 20 66 60 0\ne\u{301} 66 20 90 60 0\ni 90 20 100 60 0"
         );
         let block = super::parse(&rows, (100, 40), &Windows::default(), 2)
             .unwrap()
@@ -405,50 +400,46 @@ mod tests {
 
     #[test]
     fn retains_lines_and_word_bounds() {
-        let rows = "5\t1\t1\t1\t1\t1\t5\t2\t4\t3\t95\tCode\n5\t1\t1\t1\t1\t2\t10\t2\t6\t3\t99\t827491\n5\t1\t1\t1\t2\t1\t4\t6\t3\t2\t95\tExpires\n5\t1\t2\t1\t1\t1\t30\t9\t3\t2\t90\tNext";
-        let blocks = parse(&format!("{HEADER}{rows}"), (40, 15)).unwrap();
+        let rows = format!(
+            "{HEADER}5\t1\t1\t1\t1\t1\t5\t2\t4\t3\t95\tCode\n\
+             5\t1\t1\t1\t1\t2\t10\t2\t6\t3\t99\t827491\n\
+             5\t1\t1\t1\t2\t1\t4\t6\t3\t2\t95\tExpires\n\
+             5\t1\t2\t1\t1\t1\t30\t9\t3\t2\t90\tNext"
+        );
+        let blocks = parse(&rows, (40, 15)).unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "Code 827491\nExpires");
         assert!(blocks[0].bounds.contains((4., 2.)));
         assert!(!blocks[0].bounds.contains((21., 13.)));
-        assert!(parse(&format!("{HEADER}{rows}"), (10, 10)).is_err());
+        assert!(parse(&rows, (10, 10)).is_err());
     }
 
     #[test]
     fn repeated_headlines_keep_their_own_captions_and_separate_outlines() {
         // Two adjacent items from a 4K browser capture, in detector order.
-        let mut rows = HEADER.to_owned();
-        for (id, x, y, w, h, text) in [
-            (1, 386, 1762, 666, 33, "second caption"),
-            (2, 298, 1713, 440, 54, "second title"),
-            (3, 386, 1671, 517, 33, "first caption"),
-            (4, 298, 1622, 776, 54, "first title"),
-        ] {
-            rows.push_str(&format!(
-                "5\t1\t{id}\t1\t1\t1\t{x}\t{y}\t{w}\t{h}\t-1\t{text}\n"
-            ));
-        }
+        let rows = line_rows(&[
+            (386, 1762, 666, 33, "second caption"),
+            (298, 1713, 440, 54, "second title"),
+            (386, 1671, 517, 33, "first caption"),
+            (298, 1622, 776, 54, "first title"),
+        ]);
         let blocks = parse(&rows, (3840, 2160)).unwrap();
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0].text, "first title\nfirst caption");
-        assert_eq!(blocks[1].text, "second title\nsecond caption");
+        assert_eq!(
+            texts(&blocks),
+            ["first title\nfirst caption", "second title\nsecond caption"]
+        );
         assert!(!blocks[0].bounds.intersects(blocks[1].bounds));
     }
 
     #[test]
     fn detached_number_belongs_to_the_following_headline() {
-        let mut rows = HEADER.to_owned();
-        for (id, x, y, w, h, text) in [
-            (1, 392, 1000, 1181, 32, "Title"),
-            (2, 391, 1043, 652, 22, "Caption"),
-            (3, 307, 1087, 34, 24, "10"),
-            (4, 391, 1091, 681, 32, "Next"),
-            (5, 391, 1134, 547, 22, "Details"),
-        ] {
-            rows.push_str(&format!(
-                "5\t1\t{id}\t1\t1\t1\t{x}\t{y}\t{w}\t{h}\t95\t{text}\n"
-            ));
-        }
+        let rows = line_rows(&[
+            (392, 1000, 1181, 32, "Title"),
+            (391, 1043, 652, 22, "Caption"),
+            (307, 1087, 34, 24, "10"),
+            (391, 1091, 681, 32, "Next"),
+            (391, 1134, 547, 22, "Details"),
+        ]);
         let blocks = parse(&rows, (3840, 2160)).unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[1].text, "10 Next\nDetails");
@@ -456,24 +447,20 @@ mod tests {
 
     #[test]
     fn overlapping_lines_and_a_late_bridge_form_one_ordered_block() {
-        let mut rows = HEADER.to_owned();
         // The right fragment is higher. A middle fragment connects both sides.
-        for (id, x, y, width, text) in [
-            (1, 85, 10, 28, "right"),
-            (2, 10, 11, 25, "left"),
-            (3, 55, 12, 10, "middle"),
-            (4, 32, 23, 50, "indented"),
-            (5, 36, 49, 36, "below"),
-            (6, 155, 10, 40, "column"),
-        ] {
-            rows.push_str(&format!(
-                "5\t1\t{id}\t1\t1\t1\t{x}\t{y}\t{width}\t14\t95\t{text}\n"
-            ));
-        }
+        let rows = line_rows(&[
+            (85, 10, 28, 14, "right"),
+            (10, 11, 25, 14, "left"),
+            (55, 12, 10, 14, "middle"),
+            (32, 23, 50, 14, "indented"),
+            (36, 49, 36, 14, "below"),
+            (155, 10, 40, 14, "column"),
+        ]);
         let blocks = parse(&rows, (200, 100)).unwrap();
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0].text, "left middle right\nindented\nbelow");
-        assert_eq!(blocks[1].text, "column");
+        assert_eq!(
+            texts(&blocks),
+            ["left middle right\nindented\nbelow", "column"]
+        );
         assert_eq!(
             blocks[0].bounds,
             Rect {
@@ -488,9 +475,7 @@ mod tests {
     #[test]
     fn touching_outlines_merge_unless_a_window_intervenes() {
         let desktop = (0, 0, 100, 50);
-        let rows = format!(
-            "{HEADER}5\t1\t1\t1\t1\t1\t10\t10\t20\t6\t95\tone\n5\t1\t2\t1\t1\t1\t40\t10\t20\t6\t95\ttwo"
-        );
+        let rows = line_rows(&[(10, 10, 20, 6, "one"), (40, 10, 20, 6, "two")]);
         let blocks = parse(&rows, (100, 50)).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text, "one two");
@@ -510,22 +495,14 @@ mod tests {
             (100, 60),
         )
         .unwrap();
-        let mut rows = HEADER.to_owned();
-        for (id, x, y, text) in [
-            (1, 21, 15, "One"),
-            (2, 110, 15, "Column"),
-            (3, 21, 39, "Two"),
-            (4, 21, 63, "Below"),
-        ] {
-            rows.push_str(&format!(
-                "5\t1\t{id}\t1\t1\t1\t{x}\t{y}\t40\t16\t95\t{text}\n"
-            ));
-        }
+        let rows = line_rows(&[
+            (21, 15, 40, 16, "One"),
+            (110, 15, 40, 16, "Column"),
+            (21, 39, 40, 16, "Two"),
+            (21, 63, 40, 16, "Below"),
+        ]);
         let blocks = super::parse(&rows, (100, 60), &layout, 2).unwrap();
-        assert_eq!(
-            blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
-            ["One\nTwo", "Column", "Below"]
-        );
+        assert_eq!(texts(&blocks), ["One\nTwo", "Column", "Below"]);
         // Padding would cross the window edge, so these are the raw word bounds.
         assert_eq!(
             blocks[0].bounds,
@@ -558,21 +535,14 @@ mod tests {
             ));
         }
         let blocks = super::parse(&rows, (100, 50), &layout, 1).unwrap();
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0].text, "Left\nA");
-        assert_eq!(blocks[1].text, "Right\nB");
+        assert_eq!(texts(&blocks), ["Left\nA", "Right\nB"]);
         assert!(
             blocks
                 .iter()
                 .all(|b| layout.coverage(b.bounds) == Coverage::Inside)
         );
         let unknown = super::parse(&rows, (100, 50), &Windows::default(), 1).unwrap();
-        assert!(
-            unknown
-                .iter()
-                .map(|b| b.text.as_str())
-                .eq(["Left\nA", "Right\nB"])
-        );
+        assert_eq!(texts(&unknown), ["Left\nA", "Right\nB"]);
     }
 
     #[test]
@@ -613,10 +583,7 @@ mod tests {
             rows.push_str(&format!("5\t1\t1\t1\t1\t1\t{x}\t10\t10\t8\t90\t{text}\n"));
         }
         let blocks = super::parse(&rows, (100, 50), &layout, 1).unwrap();
-        assert_eq!(
-            blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
-            ["Left", "Front", "Right"]
-        );
+        assert_eq!(texts(&blocks), ["Left", "Front", "Right"]);
     }
 
     #[test]
@@ -626,13 +593,24 @@ mod tests {
         assert!(parse(&format!("{HEADER}5\t1"), (1, 1)).is_err());
     }
 
+    fn texts(blocks: &[Block]) -> Vec<&str> {
+        blocks.iter().map(Block::text).collect()
+    }
+
+    // The ncnn helper emits one TSV block per detected line.
+    fn line_rows(lines: &[(u32, u32, u32, u32, &str)]) -> String {
+        let mut rows = HEADER.to_owned();
+        for (id, (x, y, w, h, text)) in (1..).zip(lines) {
+            rows.push_str(&format!(
+                "5\t1\t{id}\t1\t1\t1\t{x}\t{y}\t{w}\t{h}\t-1\t{text}\n"
+            ));
+        }
+        rows
+    }
+
     fn parse(tsv: &str, size: (u32, u32)) -> Result<Vec<Block>> {
         let frame = (0, 0, size.0 as i32, size.1 as i32);
-        super::parse(
-            tsv,
-            size,
-            &Windows::project(frame, [frame], size).unwrap(),
-            1,
-        )
+        let windows = Windows::project(frame, [frame], size).unwrap();
+        super::parse(tsv, size, &windows, 1)
     }
 }

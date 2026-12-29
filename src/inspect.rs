@@ -91,7 +91,7 @@ impl Inspector {
             if hit.is_none()
                 && let State::Ready(blocks) = &self.state
                 && let Some(point) = point
-                && let Some(block) = blocks.iter().position(|b| b.bounds().contains(point))
+                && let Some(block) = block_at(blocks, point)
             {
                 let anchor = blocks[block].caret(point);
                 self.controls.selection = Some(Selection {
@@ -184,9 +184,7 @@ impl Inspector {
             .map(|s| s.block)
             .or(self.controls.focus)
             .or_else(|| self.layout.hit(pointer))
-            .or_else(|| {
-                pointer.and_then(|point| blocks.iter().position(|b| b.bounds().contains(point)))
-            });
+            .or_else(|| block_at(blocks, pointer?));
         if !self.dirty && !resized && self.active == active {
             return None;
         }
@@ -218,18 +216,14 @@ impl Inspector {
         let State::Recognizing(job, fallback) = &mut self.state else {
             return;
         };
-        let result = job.finish();
-        let until = Instant::now() + Duration::from_millis(1200);
-        self.state = match result {
-            Ok(blocks) if blocks.is_empty() => State::Notice("No text found", until, None),
-            Ok(blocks) => State::Ready(blocks),
-            Err(e) => match fallback.take() {
-                Some(windows) => {
-                    eprintln!("pixyank: {e}, falling back to Tesseract");
-                    Self::recognize(&self.image, windows, None)
-                }
-                None => State::Notice("Recognition failed", until, Some(e)),
-            },
+        self.state = match (job.finish(), fallback.take()) {
+            (Ok(blocks), _) if blocks.is_empty() => State::notice("No text found", None),
+            (Ok(blocks), _) => State::Ready(blocks),
+            (Err(e), Some(windows)) => {
+                eprintln!("pixyank: {e}, falling back to Tesseract");
+                Self::recognize(&self.image, windows, None)
+            }
+            (Err(e), None) => State::notice("Recognition failed", Some(e)),
         };
         self.dirty = true;
     }
@@ -263,11 +257,7 @@ impl Inspector {
         }
         match Job::tesseract(image.clone(), windows) {
             Ok(job) => State::Recognizing(job, None),
-            Err(e) => State::Notice(
-                "Could not start Tesseract",
-                Instant::now() + Duration::from_millis(1200),
-                Some(e),
-            ),
+            Err(e) => State::notice("Could not start Tesseract", Some(e)),
         }
     }
 
@@ -307,6 +297,16 @@ impl Inspector {
         }
         self.controls.pending_copy = Some(i);
         Action::Copy(text)
+    }
+}
+
+fn block_at(blocks: &[Block], point: (f64, f64)) -> Option<usize> {
+    blocks.iter().position(|b| b.bounds().contains(point))
+}
+
+impl State {
+    fn notice(text: &'static str, error: Option<io::Error>) -> Self {
+        Self::Notice(text, Instant::now() + Duration::from_millis(1200), error)
     }
 }
 
@@ -355,8 +355,7 @@ mod tests {
             inspector.shortcut(Shortcut::Copy),
             Action::Copy("one\n  two")
         );
-        inspector.copy_finished(Ok(()));
-        assert_confirmation(&mut inspector);
+        finish_and_check_copy(&mut inspector);
         let (display, _peer) = UnixStream::pair().unwrap();
         let start = Instant::now();
         assert!(!inspector.wait(&display).unwrap());
@@ -380,8 +379,7 @@ mod tests {
         inspector.redraw(None, 1., false);
         assert_eq!(inspector.active, Some(1));
         assert_eq!(inspector.shortcut(Shortcut::Copy), Action::Copy("other"));
-        inspector.copy_finished(Ok(()));
-        assert_confirmation(&mut inspector);
+        finish_and_check_copy(&mut inspector);
     }
 
     #[test]
@@ -397,8 +395,7 @@ mod tests {
             let mut inspector = selectable();
             assert_eq!(inspector.primary(true, Some(start)), Action::None);
             assert_eq!(inspector.primary(false, Some(end)), Action::Copy(expected));
-            inspector.copy_finished(Ok(()));
-            assert_confirmation(&mut inspector);
+            finish_and_check_copy(&mut inspector);
         }
     }
 
@@ -424,8 +421,7 @@ mod tests {
             inspector.shortcut(Shortcut::Copy),
             Action::Copy("827491\nCafé")
         );
-        inspector.copy_finished(Ok(()));
-        assert_confirmation(&mut inspector);
+        finish_and_check_copy(&mut inspector);
     }
 
     #[test]
@@ -471,8 +467,7 @@ mod tests {
         assert!(matches!(inspector.state, State::Ready(_)));
         inspector.pointer_moved();
         assert_eq!(inspector.shortcut(Shortcut::Copy), Action::Copy("other"));
-        inspector.copy_finished(Ok(()));
-        assert_confirmation(&mut inspector);
+        finish_and_check_copy(&mut inspector);
     }
 
     #[test]
@@ -503,8 +498,7 @@ mod tests {
         assert!(inspector.redraw(first, 1., false).is_some());
         assert_eq!(inspector.primary(true, first), Action::None);
         assert_eq!(inspector.primary(false, first), Action::Copy("one\n  two"));
-        inspector.copy_finished(Ok(()));
-        assert_confirmation(&mut inspector);
+        finish_and_check_copy(&mut inspector);
     }
 
     #[test]
@@ -624,7 +618,8 @@ mod tests {
         inspector
     }
 
-    fn assert_confirmation(inspector: &mut Inspector) {
+    fn finish_and_check_copy(inspector: &mut Inspector) {
+        inspector.copy_finished(Ok(()));
         assert!(matches!(inspector.state, State::Copied(None)));
         let frame = inspector.redraw(Some((45., 51.)), 1., false).unwrap();
         let expected = inspector.layout.draw(

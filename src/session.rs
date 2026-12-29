@@ -8,9 +8,10 @@ use crate::{
 use std::{
     env,
     fs::{File, TryLockError},
-    io,
+    io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 pub(super) fn freeze() -> Result<()> {
@@ -116,7 +117,7 @@ fn lock_in(dir: &Path) -> io::Result<Option<File>> {
 
 // Both tools take ownership in a background process until the next copy.
 // Only the selected UTF-8 text crosses the pipe, never the screenshot.
-fn copy_x11(text: &str) -> std::io::Result<()> {
+fn copy_x11(text: &str) -> io::Result<()> {
     publish(
         option_env!("PIXYANK_XCLIP").unwrap_or("xclip"),
         &["-selection", "clipboard"],
@@ -124,7 +125,7 @@ fn copy_x11(text: &str) -> std::io::Result<()> {
     )
 }
 
-fn copy_wayland(text: &str) -> std::io::Result<()> {
+fn copy_wayland(text: &str) -> io::Result<()> {
     publish(
         option_env!("PIXYANK_WL_COPY").unwrap_or("wl-copy"),
         &["--type", "text/plain;charset=utf-8"],
@@ -132,11 +133,7 @@ fn copy_wayland(text: &str) -> std::io::Result<()> {
     )
 }
 
-fn publish(program: &str, args: &[&str], text: &str) -> std::io::Result<()> {
-    use std::{
-        io::{self, Write},
-        process::{Command, Stdio},
-    };
+fn publish(program: &str, args: &[&str], text: &str) -> io::Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -170,34 +167,14 @@ mod tests {
 
     #[test]
     fn session_uses_each_button_events_own_coordinates() {
-        let primary = |down, x| Input::Primary {
-            down,
-            point: Some((x, 50.)),
-        };
-        assert_eq!(
-            replay(vec![
-                primary(true, 80.),
-                Input::Motion,
-                primary(false, 140.)
-            ]),
-            ["827491"]
-        );
+        let events = vec![primary(true, 80.), Input::Motion, primary(false, 140.)];
+        assert_eq!(replay(events), ["827491"]);
         assert!(replay(vec![primary(true, 180.), primary(false, 180.)]).is_empty());
     }
 
     #[test]
     fn failed_drag_copy_retries_the_same_selection_on_ctrl_c() {
-        let events = vec![
-            Input::Primary {
-                down: true,
-                point: Some((90., 50.)),
-            },
-            Input::Primary {
-                down: false,
-                point: Some((120., 50.)),
-            },
-            Input::Motion,
-        ];
+        let events = vec![primary(true, 90.), primary(false, 120.), Input::Motion];
         let mut attempts = Vec::new();
         let frames = replay_with_writer(events, |text| {
             attempts.push(text.to_owned());
@@ -218,6 +195,13 @@ mod tests {
         let args = ["-c", script];
         publish("sh", &args, "  Prüfcode  123\n第二行\n").unwrap();
         assert!(publish("sh", &args, "other").is_err());
+    }
+
+    fn primary(down: bool, x: f64) -> Input {
+        Input::Primary {
+            down,
+            point: Some((x, 50.)),
+        }
     }
 
     fn replay(events: Vec<Input>) -> Vec<String> {

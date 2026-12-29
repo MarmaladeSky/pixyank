@@ -53,11 +53,8 @@ impl Job {
     }
 
     pub(crate) fn tesseract(image: Arc<RgbaImage>, windows: Windows) -> io::Result<Self> {
-        let executable = std::env::var_os("PIXYANK_TESSERACT").unwrap_or_else(|| {
-            option_env!("PIXYANK_TESSERACT")
-                .unwrap_or("tesseract")
-                .into()
-        });
+        let default = option_env!("PIXYANK_TESSERACT").unwrap_or("tesseract");
+        let executable = std::env::var_os("PIXYANK_TESSERACT").unwrap_or_else(|| default.into());
         let mut command = Command::new(executable);
         // Sparse text mode handles isolated controls and mixed desktop layouts.
         // OpenMP overhead is particularly high on many short lines.
@@ -114,7 +111,6 @@ impl Job {
         // Closing the signal socket wakes the display loop even on worker failure.
         let worker = thread::spawn(move || {
             let _signal = signal;
-            let (w, h) = image.dimensions();
             let scale = match engine {
                 Engine::Tesseract => {
                     let scale = scale(&image);
@@ -129,7 +125,7 @@ impl Job {
             drop(input);
             let mut tsv = String::new();
             output.read_to_string(&mut tsv)?;
-            document::parse(&tsv, (w, h), &windows, scale)
+            document::parse(&tsv, image.dimensions(), &windows, scale)
         });
         Ok(Self {
             engine,

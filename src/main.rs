@@ -14,7 +14,7 @@ mod x11;
 
 use std::{env, process::ExitCode};
 
-const HELP: &str = "pixyank — Capture text from anywhere at your screen
+const HELP: &str = "pixyank — Copy text from anywhere on your screen
 
 Usage: pixyank [OPTIONS]
 

@@ -85,16 +85,11 @@ pub(super) fn open(
         let viewport = viewporter
             .as_ref()
             .map(|v| v.get_viewport(&surface, &qh, ()));
-        let source = if split {
-            windows.outputs()[i]
-        } else {
-            Rect::full(size)
-        };
-        let initial = if split {
+        let (source, initial) = if split {
             let (_, _, w, h) = state.logical[i];
-            (w as u32, h as u32)
+            (windows.outputs()[i], (w as u32, h as u32))
         } else {
-            size
+            (Rect::full(size), size)
         };
         surface.commit();
         state.views.push(View {
@@ -119,11 +114,10 @@ impl Overlay for Wayland {
         self.queue.dispatch_pending(&mut self.state)?;
         let state = &mut self.state;
         let first = &state.views[0];
-        let scale = map_pointer(None, (first.source.width, first.source.height), first.size).1;
         Ok(Update {
             input: std::mem::take(&mut state.input),
             pointer: state.pointer,
-            scale: ui_scale(scale),
+            scale: ui_scale(first.source, first.size),
             resized: state.views.iter().any(|v| v.drawn != Some(v.size)),
             configured: state.views.iter().all(|v| v.configured),
         })
@@ -380,7 +374,6 @@ impl Dispatch<wl_surface::WlSurface, usize> for State {
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_output::WlOutput);
 delegate_noop!(State: ignore outputs::ZxdgOutputManagerV1);
-
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
@@ -424,14 +417,12 @@ impl State {
 }
 
 impl View {
-    fn point(&self, pos: (f64, f64)) -> (f64, f64) {
+    fn point(&self, pos: Point) -> Point {
         let size = self.drawn.unwrap_or(self.size);
         if self.split {
             project(pos, self.source, size)
         } else {
-            map_pointer(Some(pos), (self.source.width, self.source.height), size)
-                .0
-                .unwrap()
+            fitted_point(pos, self.source, size)
         }
     }
 }
@@ -467,10 +458,9 @@ fn upload(
     let pool = shm.create_pool(file.as_fd(), len, qh, ());
     // Each surface gets a separate wl_buffer and release event. All views
     // share the same immutable pixels through the pool.
-    let split = views.len() > 1;
     for view in views {
         if let Some(viewport) = &view.viewport {
-            if split {
+            if view.split {
                 let r = view.source;
                 viewport.set_source(r.x.into(), r.y.into(), r.width.into(), r.height.into());
             }
@@ -520,7 +510,17 @@ fn key_event(key: u32, modifiers: u32) -> Option<Input> {
     }
 }
 
-fn project((x, y): (f64, f64), src: Rect, (w, h): (u32, u32)) -> (f64, f64) {
+fn fitted_point((x, y): Point, src: Rect, size: (u32, u32)) -> Point {
+    let ratio = fit_ratio(src, size);
+    let width = (ratio * src.width as f64).round().max(1.) as u32;
+    let height = (ratio * src.height as f64).round().max(1.) as u32;
+    // Undo the same integer offsets used to center the image in fit().
+    let left = (size.0 - width) / 2;
+    let top = (size.1 - height) / 2;
+    project((x - left as f64, y - top as f64), src, (width, height))
+}
+
+fn project((x, y): Point, src: Rect, (w, h): (u32, u32)) -> Point {
     (
         src.x as f64 + x * src.width as f64 / w as f64,
         src.y as f64 + y * src.height as f64 / h as f64,
@@ -529,22 +529,13 @@ fn project((x, y): (f64, f64), src: Rect, (w, h): (u32, u32)) -> (f64, f64) {
 
 // On HiDPI screens, grow controls more slowly than the screenshot scale.
 // Pointer coordinates and OCR bounds always use the full resolution.
-fn ui_scale(scale: f32) -> f32 {
+fn ui_scale(src: Rect, size: (u32, u32)) -> f32 {
+    let scale = fit_ratio(src, size).recip() as f32;
     scale.min(scale.sqrt())
 }
 
-fn map_pointer(
-    pointer: Option<(f64, f64)>,
-    (iw, ih): (u32, u32),
-    (w, h): (u32, u32),
-) -> (Option<(f64, f64)>, f32) {
-    let ratio = (w as f64 / iw as f64).min(h as f64 / ih as f64);
-    let dw = (ratio * iw as f64).round().max(1.);
-    let dh = (ratio * ih as f64).round().max(1.);
-    let left = ((w as f64 - dw) / 2.).floor();
-    let top = ((h as f64 - dh) / 2.).floor();
-    let point = pointer.map(|(x, y)| ((x - left) * iw as f64 / dw, (y - top) * ih as f64 / dh));
-    (point, ratio.recip() as f32)
+fn fit_ratio(src: Rect, (w, h): (u32, u32)) -> f64 {
+    (w as f64 / src.width as f64).min(h as f64 / src.height as f64)
 }
 
 #[cfg(test)]
@@ -565,16 +556,11 @@ mod tests {
 
     #[test]
     fn maps_pointer_through_scale_and_letterboxing() {
-        let (point, scale) = map_pointer(Some((125., 100.)), (1000, 400), (500, 400));
-        assert_eq!(point, Some((250., 0.)));
-        assert_eq!(scale, 2.);
-        assert!(
-            map_pointer(Some((50., 99.)), (1000, 400), (500, 400))
-                .0
-                .unwrap()
-                .1
-                < 0.
-        );
+        let image = Rect::full((1000, 400));
+        let size = (500, 400);
+        assert_eq!(fit_ratio(image, size), 0.5);
+        assert_eq!(fitted_point((125., 100.), image, size), (250., 0.));
+        assert!(fitted_point((50., 99.), image, size).1 < 0.);
     }
 
     #[test]
@@ -623,23 +609,22 @@ mod tests {
             windows.set_monitors(&frames, (200, 200));
             assert!(windows.outputs().is_empty());
         }
-        let point = map_pointer(Some((99., 74.)), (200, 100), (100, 100)).0;
-        assert_eq!(point, Some((198., 98.)));
+        let point = fitted_point((99., 74.), Rect::full((200, 100)), (100, 100));
+        assert_eq!(point, (198., 98.));
     }
 
     #[test]
     fn scaled_surfaces_map_back_to_full_resolution() {
-        let image = (3840, 2160);
+        let image = Rect::full((3840, 2160));
         for (surface, scale) in [
-            (image, 1_f32),
+            ((3840, 2160), 1_f32),
             ((3072, 1728), 1.25),
             ((2560, 1440), 1.5),
             ((1920, 1080), 2.),
         ] {
             let position = (300. / scale as f64, 150. / scale as f64);
-            let (point, ratio) = map_pointer(Some(position), image, surface);
-            assert_eq!(point, Some((300., 150.)));
-            assert_eq!(ui_scale(ratio), scale.sqrt());
+            assert_eq!(fitted_point(position, image, surface), (300., 150.));
+            assert_eq!(ui_scale(image, surface), scale.sqrt());
         }
     }
 
